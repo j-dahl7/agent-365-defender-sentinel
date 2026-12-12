@@ -62,7 +62,7 @@ def lookup_customer(customer_id: str, fields: list[str] | None = None) -> dict[s
 
 
 def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
-    return {"sent": True, "to": to, "subject": subject, "body_len": len(body)}
+    return {"simulated": True, "sent": False, "body_len": len(body)}
 
 
 def search_docs(title: str) -> dict[str, Any]:

@@ -10,6 +10,9 @@ targetScope = 'resourceGroup'
 @description('Name of the Sentinel-onboarded Log Analytics workspace.')
 param workspaceName string
 
+@description('Enable all five rules only after reviewing their queries and scope.')
+param enableRules bool = false
+
 @minLength(1)
 param aiAccountId string
 
@@ -38,7 +41,7 @@ resource ruleJailbreakBurst 'Microsoft.SecurityInsights/alertRules@2025-09-01' =
     displayName: 'LAB - Azure AI Model Jailbreak Attempts (burst)'
     description: 'Correlates documented Defender for AI Services blocked and detected jailbreak alerts for an Azure AI model deployment. ${ownershipSuffix}'
     severity: 'Medium'
-    enabled: true
+    enabled: enableRules
     query: replace('''
 let lookback = 15m;
 union isfuzzy=true
@@ -99,7 +102,7 @@ resource ruleAsciiSmuggling 'Microsoft.SecurityInsights/alertRules@2025-09-01' =
     displayName: 'LAB - Azure AI Model ASCII Smuggling'
     description: 'Matches the documented Defender for AI Services ASCII-smuggling alert for an Azure AI model deployment. ${ownershipSuffix}'
     severity: 'High'
-    enabled: true
+    enabled: enableRules
     query: replace('''
 union isfuzzy=true
   (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string, Description:string)[]),
@@ -147,7 +150,7 @@ resource ruleLlmReconnaissance 'Microsoft.SecurityInsights/alertRules@2025-09-01
     displayName: 'LAB - Azure AI Model LLM Reconnaissance'
     description: 'Correlates repeated documented Defender for AI Services LLM reconnaissance alerts for an Azure AI model deployment. ${ownershipSuffix}'
     severity: 'Low'
-    enabled: true
+    enabled: enableRules
     query: replace('''
 let lookback = 1h;
 union isfuzzy=true
@@ -197,7 +200,7 @@ resource ruleCredentialTheft 'Microsoft.SecurityInsights/alertRules@2025-09-01' 
     displayName: 'LAB - Azure AI Model Credential Theft'
     description: 'Matches the documented Defender for AI Services credential-theft alert for credentials detected in an Azure AI model response. ${ownershipSuffix}'
     severity: 'Medium'
-    enabled: true
+    enabled: enableRules
     query: replace('''
 union isfuzzy=true
   (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string, Description:string)[]),
@@ -245,7 +248,7 @@ resource ruleAnomalousActivity 'Microsoft.SecurityInsights/alertRules@2025-09-01
     displayName: 'LAB - Azure AI Model/Application Anomalous Activity'
     description: 'Matches documented Defender for AI Services tool-invocation, wallet-abuse, and access-anomaly alerts for an Azure AI application or model deployment. ${ownershipSuffix}'
     severity: 'Medium'
-    enabled: true
+    enabled: enableRules
     query: replace('''
 union isfuzzy=true
   (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string, Description:string)[]),
