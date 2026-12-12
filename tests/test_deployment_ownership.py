@@ -55,6 +55,8 @@ class Agent365StaticSafetyTests(unittest.TestCase):
         self.assertIn("verify_rule_inventory", deploy)
         self.assertIn("Refusing name-based cleanup", cleanup)
         self.assertIn("No resources were deleted", cleanup)
+        self.assertNotRegex(cleanup, r"(?i)\b(?:delete|purge)\b(?=\s+--|\s*\\)")
+        self.assertNotIn("--method DELETE", cleanup)
         self.assertNotIn("|| true", deploy)
         self.assertNotIn("|| true", cleanup)
 
@@ -88,6 +90,8 @@ class Agent365OwnershipRuntimeTests(unittest.TestCase):
                 "MOCK_TENANT_ID": TENANT_ID,
                 "MOCK_DEPLOYMENT_ID": DEPLOYMENT_ID,
                 "MOCK_TIER": "Standard",
+                "ENABLE_RULES": "false",
+                "DEPLOY_FOUNDRY_SCAFFOLDING": "false",
                 "MODEL_NAME": "fixture-chat",
                 "MODEL_VERSION": "2026-01-01",
                 "RESOURCE_GROUP": RESOURCE_GROUP,
@@ -201,8 +205,9 @@ elif args[:3] == ["deployment", "group", "create"]:
         owner = next(value.split("=", 1)[1] for value in args if value.startswith("ownerMarker="))
         deployment = next(value.split("=", 1)[1] for value in args if value.startswith("deploymentId="))
         suffix = f"[Owner: {owner}; Deployment: {deployment}]"
+        enabled = "enableRules=true" in args
         state["rules"] = [
-            {"name": rule_id, "properties": {"displayName": name, "description": f"Mock rule. {suffix}"}}
+            {"name": rule_id, "properties": {"enabled": enabled, "displayName": name, "description": f"Mock rule. {suffix}"}}
             for rule_id, name in zip(RULE_IDS, RULE_NAMES)
         ]
         save()
@@ -218,8 +223,10 @@ elif args and args[0] == "rest":
     method = option("--method", "GET").upper()
     url = option("--url", "")
     if method == "GET" and ("/alertRules?" in url or "mock-next-page" in url):
-        if os.environ.get("MOCK_PAGINATE_RULES") == "true" and "mock-next-page" not in url:
-            print(json.dumps({"value": [], "nextLink": "https://management.azure.com/mock-next-page"}))
+        if os.environ.get("MOCK_BAD_PAGE"):
+            print(json.dumps({"value": [], "nextLink": os.environ["MOCK_BAD_PAGE"]}))
+        elif os.environ.get("MOCK_PAGINATE_RULES") == "true" and "mock-next-page" not in url:
+            print(json.dumps({"value": [], "nextLink": url + "&skip=mock-next-page"}))
         else:
             print(json.dumps({"value": state["rules"]}))
     elif method == "DELETE":
@@ -304,6 +311,16 @@ else:
         )
         return [call for call in calls if any(fragment in call for fragment in mutation_fragments)]
 
+    def test_invalid_rule_continuations_never_reach_another_collection(self):
+        for link in ["https://example.invalid/other", "https://management.azure.com/other?skip=1"]:
+            with self.subTest(link=link):
+                self.log_path.write_text("")
+                blocked = self._run(DEPLOY_SCRIPT, MOCK_BAD_PAGE=link)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("Invalid Sentinel inventory", blocked.stderr)
+                self.assertEqual(self._mutations(self._calls()), [])
+                self.assertEqual(len([c for c in self._calls() if c.startswith("rest ")]), 1)
+
     def test_operator_and_deprecated_model_fail_before_mutations(self):
         for toggle in ('MOCK_FAIL_SIGNED_IN_USER', 'MOCK_DEPRECATED_MODEL'):
             with self.subTest(toggle=toggle):
@@ -328,25 +345,43 @@ else:
         self.assertEqual(receipt['billing_phase'], 'attempted')
         self.assertEqual(receipt['defender_ai_prior_tier'], 'Free')
 
-    def test_owned_model_deletion_precedes_group_deletion(self):
+    def test_cleanup_requires_an_explicit_preview_even_with_a_matching_manifest(self):
         deployed = self._run(DEPLOY_SCRIPT)
         self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        receipt = self.manifest_path.read_bytes()
+        before = self._read_azure_state()
+        self.base_env.pop('PLAN_ONLY', None)
         self.log_path.write_text('')
-        cleanup = self._run(CLEANUP_SCRIPT, MOCK_MODEL_PRESENT='true')
-        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
-        calls = self._calls()
-        model_delete = next(i for i, call in enumerate(calls) if 'account deployment delete' in call)
-        group_delete = next(i for i, call in enumerate(calls) if 'group delete' in call)
-        self.assertLess(model_delete, group_delete)
+        for settings in ({}, {'PLAN_ONLY': ''}, {'PLAN_ONLY': 'false'}, {'PLAN_ONLY': 'yes'}):
+            with self.subTest(settings=settings):
+                cleanup = self._run(CLEANUP_SCRIPT, MOCK_MODEL_PRESENT='true', **settings)
+                self.assertEqual(cleanup.returncode, 2, cleanup.stderr)
+                self.assertIn('PLAN_ONLY=true', cleanup.stderr)
+                self.assertEqual(self._calls(), [])
+                self.assertEqual(self.manifest_path.read_bytes(), receipt)
+                self.assertEqual(self._read_azure_state(), before)
 
-    def test_legacy_model_metadata_blocks_all_deletes_until_group_is_absent(self):
+        preview = self._run(CLEANUP_SCRIPT, PLAN_ONLY='true', MOCK_MODEL_PRESENT='true')
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn('Matching model name present: true', preview.stdout)
+        self.assertIn('Matching rules present: 5', preview.stdout)
+        self.assertIn('Child ownership is unverified', preview.stdout)
+        invalid = self._run(CLEANUP_SCRIPT, PLAN_ONLY='true', MOCK_BAD_PAGE='https://example.invalid/other')
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('Invalid Sentinel inventory', invalid.stderr)
+        self.assertFalse(any('example.invalid' in call for call in self._calls()))
+        self.assertEqual(self._mutations(self._calls()), [])
+        self.assertEqual(self.manifest_path.read_bytes(), receipt)
+        self.assertEqual(self._read_azure_state(), before)
+
+    def test_legacy_model_metadata_blocks_preview_until_group_is_absent(self):
         deployed = self._run(DEPLOY_SCRIPT)
         self.assertEqual(deployed.returncode, 0, deployed.stderr)
         manifest = json.loads(self.manifest_path.read_text(encoding='utf-8'))
         del manifest['ai_model_deployment_name']
         self.manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
         self.log_path.write_text('')
-        cleanup = self._run(CLEANUP_SCRIPT)
+        cleanup = self._run(CLEANUP_SCRIPT, PLAN_ONLY='true')
         self.assertNotEqual(cleanup.returncode, 0)
         self.assertIn('Legacy or partial model ownership metadata', cleanup.stderr)
         self.assertEqual(self._mutations(self._calls()), [])
@@ -354,9 +389,11 @@ else:
         state['rg_exists'] = False
         self.state_path.write_text(json.dumps(state), encoding='utf-8')
         self.log_path.write_text('')
-        cleanup = self._run(CLEANUP_SCRIPT)
+        cleanup = self._run(CLEANUP_SCRIPT, PLAN_ONLY='true')
         self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
-        self.assertFalse(any('group delete' in call for call in self._calls()))
+        self.assertIn('Matching model name present: not checked', cleanup.stdout)
+        self.assertEqual(self._mutations(self._calls()), [])
+        self.assertTrue(self.manifest_path.exists())
 
     def test_plan_and_collisions_fail_before_any_mutation(self):
         plan = self._run(DEPLOY_SCRIPT, PLAN_ONLY="true", MOCK_TIER="Free")
@@ -399,6 +436,9 @@ else:
         self.assertEqual(manifest["resource_group_id"].lower(), RESOURCE_GROUP_ID.lower())
         self.assertEqual(stat.S_IMODE(self.manifest_path.stat().st_mode), 0o600)
         self.assertEqual(len(self._read_azure_state()["rules"]), 5)
+        self.assertTrue(all(rule["properties"]["enabled"] is False for rule in self._read_azure_state()["rules"]))
+        self.assertTrue(any("deployFoundryScaffolding=false" in call for call in self._calls()))
+        self.assertTrue(all("--wait" in call for call in self._calls() if call.startswith("provider register")))
         self.assertEqual(manifest["ai_services_name"], "agent365ais123456")
         self.assertTrue(manifest["ai_services_id"].startswith(RESOURCE_GROUP_ID))
 
@@ -407,6 +447,16 @@ else:
         self.assertIn("Verified owned rerun", rerun.stdout)
         group_creates = [call for call in self._calls() if call.startswith("group create ")]
         self.assertEqual(len(group_creates), 1)
+
+    def test_enabled_rules_require_explicit_opt_in_on_later_runs(self):
+        deployed = self._run(DEPLOY_SCRIPT, ENABLE_RULES="true")
+        self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        self.assertTrue(all(rule["properties"]["enabled"] for rule in self._read_azure_state()["rules"]))
+        self.log_path.write_text("")
+        rerun = self._run(DEPLOY_SCRIPT)
+        self.assertNotEqual(rerun.returncode, 0)
+        self.assertIn("is active", rerun.stderr)
+        self.assertEqual(self._mutations(self._calls()), [])
 
     def test_legacy_purge_flags_refuse_owned_and_absent_groups_without_mutations(self):
         deployed = self._run(DEPLOY_SCRIPT)
@@ -422,7 +472,7 @@ else:
             self.assertEqual(self._calls()[start:], [])
             self.assertTrue(self.manifest_path.exists())
 
-    def test_cleanup_preflights_every_rule_and_recovers_from_partial_failure(self):
+    def test_cleanup_previews_every_rule_and_reports_a_partial_inventory(self):
         deployed = self._run(DEPLOY_SCRIPT)
         self.assertEqual(deployed.returncode, 0, deployed.stderr or deployed.stdout)
 
@@ -435,7 +485,7 @@ else:
         azure_state["rules"][4]["properties"]["description"] = "foreign rule"
         self.state_path.write_text(json.dumps(azure_state), encoding="utf-8")
         collision_start = len(self._calls())
-        collision = self._run(CLEANUP_SCRIPT)
+        collision = self._run(CLEANUP_SCRIPT, PLAN_ONLY="true")
         self.assertNotEqual(collision.returncode, 0)
         self.assertIn("not owned by deployment", collision.stderr)
         self.assertEqual(self._mutations(self._calls()[collision_start:]), [])
@@ -445,22 +495,16 @@ else:
         azure_state["rules"][4]["properties"]["description"] = f"Mock rule. {ownership}"
         self.state_path.write_text(json.dumps(azure_state), encoding="utf-8")
 
-        failure_start = len(self._calls())
-        partial = self._run(CLEANUP_SCRIPT, MOCK_FAIL_DELETE_RULE=RULE_IDS[2])
-        self.assertEqual(partial.returncode, 23, partial.stderr or partial.stdout)
-        after_partial = self._read_azure_state()
-        self.assertEqual([rule["name"] for rule in after_partial["rules"]], RULE_IDS[2:])
-        self.assertTrue(after_partial["rg_exists"])
-        self.assertFalse(
-            any(call.startswith("group delete ") for call in self._calls()[failure_start:])
-        )
-
-        retry = self._run(CLEANUP_SCRIPT)
-        self.assertEqual(retry.returncode, 0, retry.stderr or retry.stdout)
-        final_state = self._read_azure_state()
-        self.assertEqual(final_state["rules"], [])
-        self.assertFalse(final_state["rg_exists"])
-        self.assertTrue(self.manifest_path.exists())
+        # A previous manual cleanup removed two rules. Preview only the rest.
+        azure_state["rules"] = azure_state["rules"][2:]
+        self.state_path.write_text(json.dumps(azure_state), encoding="utf-8")
+        receipt = self.manifest_path.read_bytes()
+        partial = self._run(CLEANUP_SCRIPT, PLAN_ONLY="true", MOCK_PAGINATE_RULES="true")
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        self.assertIn('Matching rules present: 3', partial.stdout)
+        self.assertEqual(self._mutations(self._calls()[plan_start:]), [])
+        self.assertEqual(self._read_azure_state(), azure_state)
+        self.assertEqual(self.manifest_path.read_bytes(), receipt)
 
 
 if __name__ == "__main__":

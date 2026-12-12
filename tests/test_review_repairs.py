@@ -26,6 +26,21 @@ class ReviewRepairs(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.validate_selection([{'model': model}], 'fixture-chat', '2026-01-01', 'Standard', 51)
 
+    def test_optional_resources_and_rules_are_off_by_default(self):
+        main = (ROOT / 'infra/main.bicep').read_text()
+        self.assertIn('param deployFoundryScaffolding bool = false', main)
+        self.assertEqual(main.count('if (deployFoundryScaffolding)'), 9)
+        self.assertIn('allowSharedKeyAccess: false', main)
+        rules = (ROOT / 'infra/sentinel-rules.bicep').read_text()
+        self.assertIn('param enableRules bool = false', rules)
+        self.assertEqual(rules.count('enabled: enableRules'), 5)
+        self.assertNotIn('enabled: true', rules)
+
+    def test_mail_tool_is_simulated_and_returns_no_recipient_or_subject(self):
+        tools = load('model_tool_outcome_test', ROOT / 'agent/tools.py')
+        self.assertEqual(tools.send_email('test@example.invalid', 'fixture', 'test'),
+                         {'simulated': True, 'sent': False, 'body_len': 4})
+
     def test_model_controlled_document_titles_are_literal_and_confined(self):
         tools = load('real_agent_tools_review', ROOT / 'agent/tools.py')
         for title in ('', '/etc/passwd', '../README', 'C:/x', '**/', 'rel*', None):
@@ -49,6 +64,9 @@ class ReviewRepairs(unittest.TestCase):
             self.assertEqual(len(previews), 1)
             commands = [line for line in previews[0].splitlines() if line.strip() and not line.startswith('#')]
             self.assertEqual(commands, [f'PLAN_ONLY=true ./scripts/{script}.sh'])
+        cleanups = [line.strip() for block in blocks for line in block.splitlines()
+                    if 'scripts/cleanup.sh' in line and not line.lstrip().startswith('#')]
+        self.assertEqual(cleanups, ['PLAN_ONLY=true ./scripts/cleanup.sh'])
         source = (ROOT / 'scripts/deploy-lab.sh').read_text()
         self.assertLess(source.index('record_phase group attempted'), source.index('az group create'))
         self.assertLess(source.index('record_phase billing attempted'), source.index('az security pricing create'))
