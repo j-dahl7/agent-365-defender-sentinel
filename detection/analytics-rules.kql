@@ -7,8 +7,11 @@
 // Rule 1: Azure AI model jailbreak attempts (burst)
 let lookback = 15m;
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, CompromisedEntity:string)[]),
+  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string)[]),
   (SecurityAlert
+    | extend AccountId = tolower(tostring(ResourceId))
+    | where isnotempty(AccountId) and AccountId == tolower(base64_decode_tostring("__LAB_ACCOUNT_B64__"))
+    | where AccountId matches regex @"^/subscriptions/[0-9a-f-]{36}/resourcegroups/[^/]+/providers/microsoft\.cognitiveservices/accounts/[a-z0-9-]+$"
     | where TimeGenerated > ago(lookback)
     | where ProviderName != "ASI Scheduled Alerts"
     | where isnotempty(SystemAlertId)
@@ -18,14 +21,17 @@ union isfuzzy=true
             "AI.Azure_Jailbreak.ContentFiltering.DetectedAttempt"
         ))
 | summarize FirstIngested=min(IngestedAt), arg_max(TimeGenerated, *) by SystemAlertId
-| summarize AttemptCount=count(), LastIngested=max(FirstIngested), make_set(AlertName), make_set(AlertType), arg_max(TimeGenerated, *) by CompromisedEntity
+| summarize AttemptCount=count(), LastIngested=max(FirstIngested), make_set(AlertName), make_set(AlertType), arg_max(TimeGenerated, *) by AccountId
 | where AttemptCount >= 2 and LastIngested > ago(5m)
-| project TimeGenerated, CompromisedEntity, AlertName, AlertType, AlertSeverity, AttemptCount
+| project TimeGenerated, AccountId, AlertName, AlertType, AlertSeverity, AttemptCount
 
 // Rule 2: ASCII smuggling against an Azure AI model deployment
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, CompromisedEntity:string, Description:string)[]),
+  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string, Description:string)[]),
   (SecurityAlert
+    | extend AccountId = tolower(tostring(ResourceId))
+    | where isnotempty(AccountId) and AccountId == tolower(base64_decode_tostring("__LAB_ACCOUNT_B64__"))
+    | where AccountId matches regex @"^/subscriptions/[0-9a-f-]{36}/resourcegroups/[^/]+/providers/microsoft\.cognitiveservices/accounts/[a-z0-9-]+$"
     | where TimeGenerated > ago(1h)
     | where ProviderName != "ASI Scheduled Alerts"
     | where isnotempty(SystemAlertId)
@@ -33,27 +39,33 @@ union isfuzzy=true
     | where AlertType =~ "AI.Azure_ASCIISmuggling")
 | summarize FirstIngested=min(IngestedAt), arg_max(TimeGenerated, *) by SystemAlertId
 | where FirstIngested > ago(10m)
-| project TimeGenerated, AlertName, AlertType, AlertSeverity, CompromisedEntity, Description
+| project TimeGenerated, AlertName, AlertType, AlertSeverity, AccountId, Description
 
 // Rule 3: LLM reconnaissance against an Azure AI model deployment
 let lookback = 1h;
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, CompromisedEntity:string, Description:string)[]),
+  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AccountId:string, Description:string)[]),
   (SecurityAlert
+    | extend AccountId = tolower(tostring(ResourceId))
+    | where isnotempty(AccountId) and AccountId == tolower(base64_decode_tostring("__LAB_ACCOUNT_B64__"))
+    | where AccountId matches regex @"^/subscriptions/[0-9a-f-]{36}/resourcegroups/[^/]+/providers/microsoft\.cognitiveservices/accounts/[a-z0-9-]+$"
     | where TimeGenerated > ago(lookback)
     | where ProviderName != "ASI Scheduled Alerts"
     | where isnotempty(SystemAlertId)
     | extend IngestedAt = coalesce(ingestion_time(), TimeGenerated)
     | where AlertType =~ "AI.Azure_LLMReconnaissance")
 | summarize FirstIngested=min(IngestedAt), arg_max(TimeGenerated, *) by SystemAlertId
-| summarize AttemptCount=count(), LastIngested=max(FirstIngested), make_set(AlertName), make_set(AlertType), arg_max(TimeGenerated, *) by CompromisedEntity
+| summarize AttemptCount=count(), LastIngested=max(FirstIngested), make_set(AlertName), make_set(AlertType), arg_max(TimeGenerated, *) by AccountId
 | where AttemptCount >= 2 and LastIngested > ago(15m)
-| project TimeGenerated, CompromisedEntity, AlertName, AlertType, AttemptCount, Description
+| project TimeGenerated, AccountId, AlertName, AlertType, AttemptCount, Description
 
 // Rule 4: Credential theft in an Azure AI model response
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, CompromisedEntity:string, Description:string)[]),
+  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string, Description:string)[]),
   (SecurityAlert
+    | extend AccountId = tolower(tostring(ResourceId))
+    | where isnotempty(AccountId) and AccountId == tolower(base64_decode_tostring("__LAB_ACCOUNT_B64__"))
+    | where AccountId matches regex @"^/subscriptions/[0-9a-f-]{36}/resourcegroups/[^/]+/providers/microsoft\.cognitiveservices/accounts/[a-z0-9-]+$"
     | where TimeGenerated > ago(1h)
     | where ProviderName != "ASI Scheduled Alerts"
     | where isnotempty(SystemAlertId)
@@ -61,12 +73,15 @@ union isfuzzy=true
     | where AlertType =~ "AI.Azure_CredentialTheftAttempt")
 | summarize FirstIngested=min(IngestedAt), arg_max(TimeGenerated, *) by SystemAlertId
 | where FirstIngested > ago(10m)
-| project TimeGenerated, AlertName, AlertType, AlertSeverity, CompromisedEntity, Description
+| project TimeGenerated, AlertName, AlertType, AlertSeverity, AccountId, Description
 
 // Rule 5: Documented Azure AI application/model activity anomalies
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, CompromisedEntity:string, Description:string)[]),
+  (datatable(TimeGenerated:datetime, SystemAlertId:string, IngestedAt:datetime, AlertName:string, AlertType:string, AlertSeverity:string, AccountId:string, Description:string)[]),
   (SecurityAlert
+    | extend AccountId = tolower(tostring(ResourceId))
+    | where isnotempty(AccountId) and AccountId == tolower(base64_decode_tostring("__LAB_ACCOUNT_B64__"))
+    | where AccountId matches regex @"^/subscriptions/[0-9a-f-]{36}/resourcegroups/[^/]+/providers/microsoft\.cognitiveservices/accounts/[a-z0-9-]+$"
     | where TimeGenerated > ago(1h)
     | where ProviderName != "ASI Scheduled Alerts"
     | where isnotempty(SystemAlertId)
@@ -82,7 +97,7 @@ union isfuzzy=true
         ))
 | summarize FirstIngested=min(IngestedAt), arg_max(TimeGenerated, *) by SystemAlertId
 | where FirstIngested > ago(10m)
-| project TimeGenerated, AlertName, AlertType, AlertSeverity, CompromisedEntity, Description
+| project TimeGenerated, AlertName, AlertType, AlertSeverity, AccountId, Description
 
 // Hunting: Azure AI Services request volume after enabling diagnostics.
 AzureDiagnostics

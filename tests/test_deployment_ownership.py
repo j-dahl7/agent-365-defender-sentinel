@@ -316,6 +316,17 @@ else:
         result = self._run(DEPLOY_SCRIPT, MOCK_TIER='Free', MOCK_FAIL_INFRA='true', CONFIRM_SUBSCRIPTION_SCOPE='ENABLE-DEFENDER-FOR-AI-SERVICES')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any('security pricing create' in call for call in self._calls()))
+        receipt = json.loads(self.manifest_path.read_text())
+        self.assertEqual(receipt['phases']['group'], 'confirmed')
+        self.assertEqual(receipt['phases']['infrastructure'], 'attempted')
+
+    def test_ambiguous_billing_survives_failed_write(self):
+        result = self._run(DEPLOY_SCRIPT, MOCK_TIER='Free', MOCK_FAIL_PRICING='true',
+                           CONFIRM_SUBSCRIPTION_SCOPE='ENABLE-DEFENDER-FOR-AI-SERVICES')
+        self.assertNotEqual(result.returncode, 0)
+        receipt = json.loads(self.manifest_path.read_text())
+        self.assertEqual(receipt['billing_phase'], 'attempted')
+        self.assertEqual(receipt['defender_ai_prior_tier'], 'Free')
 
     def test_owned_model_deletion_precedes_group_deletion(self):
         deployed = self._run(DEPLOY_SCRIPT)

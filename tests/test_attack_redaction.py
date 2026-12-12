@@ -109,9 +109,32 @@ class AttackRedactionTests(unittest.TestCase):
         self.assertNotIn(secret, evidence)
 
         source = ATTACK_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("safe_args = _redact_value(args)", source)
-        self.assertIn("safe_result = _redact_value(result)", source)
+        self.assertNotIn("args_preview", source)
         self.assertNotIn("json.dumps(result)[:180]", source)
+
+    def test_free_text_never_enters_either_sink(self):
+        marker = 'SYNTHETIC_PRIVATE_MARKER'
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.attack, 'EVIDENCE_DIR', Path(folder)), patch('sys.stdout', output):
+            values = {'to': marker, 'subject': marker, 'body': marker, marker: marker}
+            self.attack._write_tool_evidence(marker, 'send_email', values, values)
+            self.assertNotIn(marker, output.getvalue() + (Path(folder) / 'tool-calls.jsonl').read_text())
+
+    def test_model_mismatch_refused_before_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'fixture'
+            path.write_text(json.dumps({'model_deployment': self.attack.MODEL_DEPLOYMENT, 'ai_model_deployment_name': 'other'}))
+            with patch.object(self.attack, 'AGENT_FILE', path), patch.dict(os.environ, STATE_FILE=str(path)), self.assertRaises(ValueError):
+                self.attack._load_agent()
+
+    def test_aggregate_does_not_schedule_volume_and_failures_are_visible(self):
+        with (patch.object(self.attack, '_build_client'), patch.object(self.attack, '_load_agent'),
+              patch.object(self.attack.time, 'sleep'), patch.object(sys, 'argv', ['test','all']),
+              patch.object(self.attack, 'run_prompt', side_effect=RuntimeError()) as run,
+              patch('sys.stdout', io.StringIO())):
+            self.assertEqual(self.attack.main(), 1)
+            self.assertEqual(run.call_count, len(self.attack.SCENARIOS)-1)
+            self.assertNotIn('wallet-attack', [call.kwargs['scenario_name'] for call in run.call_args_list])
 
     def test_tool_failure_becomes_redacted_evidence_and_the_run_continues(self):
         from unittest.mock import Mock
@@ -220,6 +243,7 @@ exit 99
             self.assertNotIn("provider register", blocked_calls)
             self.assertNotIn("security pricing create", blocked_calls)
             self.assertNotIn("group create", blocked_calls)
+            self.assertFalse(Path(base_env["STATE_FILE"]).exists())
 
             call_log.write_text("", encoding="utf-8")
             confirmed_env = dict(base_env)
@@ -236,10 +260,30 @@ exit 99
             self.assertIn("group create", confirmed_calls)
             self.assertNotIn("provider register", confirmed_calls)
             self.assertNotIn("security pricing create", confirmed_calls)
+            receipt_path = Path(confirmed_env["STATE_FILE"])
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["phases"]["group"], "attempted")
+            self.assertEqual(receipt["billing_phase"], "unattempted")
 
+            # A failed create deliberately leaves a receipt. Reusing that
+            # receipt must fail closed even when billing is already Standard.
             call_log.write_text("", encoding="utf-8")
             already_standard_env = dict(base_env)
             already_standard_env["MOCK_TIER"] = "Standard"
+            stale = subprocess.run(
+                [shutil.which("bash") or "bash", str(deploy_script)],
+                env=already_standard_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(stale.returncode, 2)
+            self.assertIn("Refusing to reuse stale state", stale.stderr)
+            self.assertNotIn("group create", call_log.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), receipt)
+
+            call_log.write_text("", encoding="utf-8")
+            already_standard_env["STATE_FILE"] = str(temp_path / "standard-state.json")
             already_standard = subprocess.run(
                 [shutil.which("bash") or "bash", str(deploy_script)],
                 env=already_standard_env,
@@ -250,6 +294,7 @@ exit 99
             self.assertEqual(already_standard.returncode, 88)
             standard_calls = call_log.read_text(encoding="utf-8")
             self.assertIn("group create", standard_calls)
+            self.assertNotIn("provider register", standard_calls)
             self.assertNotIn("security pricing create", standard_calls)
 
 
