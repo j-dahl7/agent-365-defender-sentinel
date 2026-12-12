@@ -6,3 +6,4 @@ agent/agent.json
 .agent365-lab-state.json.tmp.*
 *.bicepparam
 .DS_Store
+evidence/

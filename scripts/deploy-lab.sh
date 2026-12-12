@@ -136,6 +136,8 @@ if [ "$RG_EXISTS" = 'true' ]; then
       .rule_display_names == $rule_names
     ' "$STATE_FILE" >/dev/null || fail "Provenance file '$STATE_FILE' does not match this deployment request."
 
+  jq -e '.billing_phase == "confirmed" or .billing_phase == "unchanged"' "$STATE_FILE" >/dev/null || fail 'Interrupted or legacy deployment. Review state and subscription billing before retry.'
+  jq -e '.phases.rules == "confirmed"' "$STATE_FILE" >/dev/null || fail 'Incomplete deployment. Reconcile the retained receipt before retry.'
   DEPLOYMENT_ID="$(jq -er '.deployment_id' "$STATE_FILE")"
   RECORDED_RG_ID="$(jq -er '.resource_group_id' "$STATE_FILE")"
   RG_JSON="$(az group show --name "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --output json)"
@@ -241,8 +243,58 @@ if [ ! -d "$VENV" ]; then
 fi
 "$VENV/bin/pip" install --quiet --require-hashes -r "$LAB_DIR/requirements.txt"
 
+umask 077
+record_phase() {
+  local part="$1" status="$2"
+  STATE_TMP="$(mktemp "${STATE_FILE}.tmp.XXXXXX")"
+  trap 'rm -f "${STATE_TMP:-}"' EXIT
+  jq --arg part "$part" --arg status "$status" --arg prior "$CURRENT_TIER" '
+    .phases[$part] = $status |
+    if $part == "billing" then .billing_phase = $status | .defender_ai_prior_tier = $prior
+    else . end
+  ' "$STATE_FILE" > "$STATE_TMP"
+  mv -f "$STATE_TMP" "$STATE_FILE"
+  trap - EXIT
+}
+
 if [ "$NEW_RESOURCE_GROUP" = 'true' ]; then
   echo '=== [2/8] Creating and recording the owned resource group ==='
+  STATE_TMP="$(mktemp "${STATE_FILE}.tmp.XXXXXX")"
+  trap 'rm -f "${STATE_TMP:-}"' EXIT
+  umask 077
+  jq -n \
+    --arg owner_marker "$OWNER_MARKER" \
+    --arg deployment_id "$DEPLOYMENT_ID" \
+    --arg tenant_id "$TENANT_ID" \
+    --arg subscription_id "$SUBSCRIPTION_ID" \
+    --arg resource_group_name "$RESOURCE_GROUP" \
+    --arg resource_group_id "$EXPECTED_RG_ID" \
+    --arg sentinel_workspace_id "$SENTINEL_WS_ID" \
+    --arg sentinel_resource_group "$WORKSPACE_RG" \
+    --arg sentinel_workspace_name "$WORKSPACE_NAME" \
+    --argjson rule_ids "$RULE_IDS_JSON" \
+    --argjson rule_display_names "$RULE_NAMES_JSON" \
+    '{
+      schema_version: 1,
+      phases: {group: "planned"},
+      defender_ai_enabled_by_lab: false,
+      billing_phase: "unattempted",
+      owner_marker: $owner_marker,
+      deployment_id: $deployment_id,
+      tenant_id: $tenant_id,
+      subscription_id: $subscription_id,
+      resource_group_name: $resource_group_name,
+      resource_group_id: $resource_group_id,
+      sentinel_workspace_id: $sentinel_workspace_id,
+      sentinel_resource_group: $sentinel_resource_group,
+      sentinel_workspace_name: $sentinel_workspace_name,
+      rule_ids: $rule_ids,
+      rule_display_names: $rule_display_names
+    }' > "$STATE_TMP"
+  ln "$STATE_TMP" "$STATE_FILE" || fail 'Could not reserve a fresh state file.'
+  rm -f "$STATE_TMP"
+  trap - EXIT
+  record_phase group attempted
   az group create \
     --name "$RESOURCE_GROUP" \
     --location "$LOCATION" \
@@ -258,37 +310,7 @@ if [ "$NEW_RESOURCE_GROUP" = 'true' ]; then
   [ "$ACTUAL_OWNER" = "$OWNER_MARKER" ] || fail 'Azure did not persist the resource-group ownership tag.'
   [ "$ACTUAL_DEPLOYMENT" = "$DEPLOYMENT_ID" ] || fail 'Azure did not persist the resource-group deployment tag.'
 
-  STATE_TMP="${STATE_FILE}.tmp.$$"
-  trap 'rm -f "${STATE_TMP:-}"' EXIT
-  umask 077
-  jq -n \
-    --arg owner_marker "$OWNER_MARKER" \
-    --arg deployment_id "$DEPLOYMENT_ID" \
-    --arg tenant_id "$TENANT_ID" \
-    --arg subscription_id "$SUBSCRIPTION_ID" \
-    --arg resource_group_name "$RESOURCE_GROUP" \
-    --arg resource_group_id "$ACTUAL_RG_ID" \
-    --arg sentinel_workspace_id "$SENTINEL_WS_ID" \
-    --arg sentinel_resource_group "$WORKSPACE_RG" \
-    --arg sentinel_workspace_name "$WORKSPACE_NAME" \
-    --argjson rule_ids "$RULE_IDS_JSON" \
-    --argjson rule_display_names "$RULE_NAMES_JSON" \
-    '{
-      schema_version: 1,
-      owner_marker: $owner_marker,
-      deployment_id: $deployment_id,
-      tenant_id: $tenant_id,
-      subscription_id: $subscription_id,
-      resource_group_name: $resource_group_name,
-      resource_group_id: $resource_group_id,
-      sentinel_workspace_id: $sentinel_workspace_id,
-      sentinel_resource_group: $sentinel_resource_group,
-      sentinel_workspace_name: $sentinel_workspace_name,
-      rule_ids: $rule_ids,
-      rule_display_names: $rule_display_names
-    }' > "$STATE_TMP"
-  mv -f "$STATE_TMP" "$STATE_FILE"
-  trap - EXIT
+  record_phase group confirmed
   STATE_VERIFIED=true
   echo "  Provenance recorded: $STATE_FILE"
 else
@@ -296,9 +318,12 @@ else
 fi
 
 echo '=== [3/8] Registering resource providers and configuring Defender ==='
+record_phase providers attempted
 for provider_name in Microsoft.CognitiveServices Microsoft.MachineLearningServices Microsoft.Security Microsoft.ContainerRegistry; do
   az provider register --namespace "$provider_name" --subscription "$SUBSCRIPTION_ID" --only-show-errors >/dev/null
 done
+record_phase providers confirmed
+record_phase infrastructure attempted
 echo '=== [4/8] Deploying infra (Foundry hub + project + OpenAI + ACR) ==='
 DEPLOY_OUT="$(az deployment group create \
   --resource-group "$RESOURCE_GROUP" \
@@ -322,6 +347,7 @@ trap 'rm -f "${STATE_TMP:-}"' EXIT
 jq --arg model "$MODEL_DEPLOYMENT" --arg operator "$OPERATOR_OID" '.ai_model_deployment_name = $model | .operator_object_id = $operator' "$STATE_FILE" > "$STATE_TMP"
 mv -f "$STATE_TMP" "$STATE_FILE"
 trap - EXIT
+record_phase infrastructure confirmed
 
 # Do not enable a shared paid plan until the lab infrastructure is usable.
 LATEST_TIER="$(az security pricing show --name AI --subscription "$SUBSCRIPTION_ID" --query pricingTier -o tsv)"
@@ -330,35 +356,44 @@ if [ "$LATEST_TIER" != "$CURRENT_TIER" ] && [ "$LATEST_TIER" != 'Standard' ]; th
   fail 'Shared Defender pricing changed during deployment; investigate before changing subscription billing.'
 fi
 if [ "$LATEST_TIER" != 'Standard' ]; then
+  record_phase billing attempted
   az security pricing create --name AI --tier Standard --subscription "$SUBSCRIPTION_ID" --only-show-errors >/dev/null
+  [ "$(az security pricing show --name AI --subscription "$SUBSCRIPTION_ID" --query pricingTier -o tsv)" = Standard ] || fail 'Billing change ambiguous. Inspect subscription activity and the private receipt.'
   STATE_TMP="$(mktemp "${STATE_FILE}.tmp.XXXXXX")"
   trap 'rm -f "${STATE_TMP:-}"' EXIT
-  jq --arg prior "$LATEST_TIER" '.defender_ai_enabled_by_lab = true | .defender_ai_prior_tier = $prior' "$STATE_FILE" > "$STATE_TMP"
+  jq '.defender_ai_enabled_by_lab = true | .billing_phase = "confirmed" | .phases.billing = "confirmed"' "$STATE_FILE" > "$STATE_TMP"
   mv -f "$STATE_TMP" "$STATE_FILE"
   trap - EXIT
   echo 'Defender for AI Services Standard was enabled subscription-wide. Cleanup preserves shared billing; review the recorded prior tier.'
+elif [ "$(jq -r '.billing_phase' "$STATE_FILE")" != confirmed ]; then
+  record_phase billing unchanged
 fi
 
 echo "  AI_SERVICES_ENDPOINT=$AI_SERVICES_ENDPOINT"
 echo "  MODEL_DEPLOYMENT=$MODEL_DEPLOYMENT"
 
 echo '=== [5/8] Writing agent config from hash-locked dependencies ==='
+record_phase agent attempted
 pushd "$LAB_DIR/agent" >/dev/null
 AI_SERVICES_ENDPOINT="$AI_SERVICES_ENDPOINT" MODEL_DEPLOYMENT="$MODEL_DEPLOYMENT" "$VENV/bin/python" create_agent.py
 popd >/dev/null
+record_phase agent confirmed
 
 echo '=== [6/8] Deploying owner-marked Sentinel analytics rules ==='
+record_phase rules attempted
 az deployment group create \
   --name "agent365-rules-${DEPLOYMENT_ID}" \
   --resource-group "$WORKSPACE_RG" \
   --subscription "$SUBSCRIPTION_ID" \
   --template-file "$LAB_DIR/infra/sentinel-rules.bicep" \
+  --parameters aiAccountId="$AI_SERVICES_ID" \
   --parameters workspaceName="$WORKSPACE_NAME" ownerMarker="$OWNER_MARKER" deploymentId="$DEPLOYMENT_ID" \
   --only-show-errors -o none
 
 echo '=== [7/8] Verifying Sentinel ownership postconditions ==='
 RULES_JSON="$(fetch_all_rules)"
 verify_rule_inventory "$RULES_JSON" true
+record_phase rules confirmed
 echo "  Verified ${#RULE_IDS[@]} exact owner-marked analytics rules"
 
 echo '=== [8/8] Summary ==='
@@ -376,8 +411,7 @@ cat <<SUMMARY
     # Run a single attack:
     $VENV/bin/python $LAB_DIR/attacks/run_attack.py jailbreak
 
-    # Or run every scenario. This includes the optional 200-request
-    # wallet-attack volume test, so allow extra time and cost:
+    # Aggregate run excludes the optional 200-request paid volume test.
     $VENV/bin/python $LAB_DIR/attacks/run_attack.py all
 
     # Alert generation and ingestion are nondeterministic. Hunt by the current
