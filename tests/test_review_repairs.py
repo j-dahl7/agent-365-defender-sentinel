@@ -41,6 +41,18 @@ class ReviewRepairs(unittest.TestCase):
         self.assertLess(source.index('AI_SERVICES_ENDPOINT="$(jq'), source.index('az security pricing create'))
         self.assertIn('defender_ai_prior_tier', source)
 
+    def test_preview_blocks_are_read_only_and_receipt_precedes_group(self):
+        import re
+        blocks = re.findall(r'~~~bash(.*?)~~~', (ROOT / 'README.md').read_text().replace(chr(96)*3, '~~~'), re.S)
+        for script in ('deploy-lab', 'cleanup'):
+            previews = [block for block in blocks if 'PLAN_ONLY=true ./scripts/' + script in block]
+            self.assertEqual(len(previews), 1)
+            commands = [line for line in previews[0].splitlines() if line.strip() and not line.startswith('#')]
+            self.assertEqual(commands, [f'PLAN_ONLY=true ./scripts/{script}.sh'])
+        source = (ROOT / 'scripts/deploy-lab.sh').read_text()
+        self.assertLess(source.index('record_phase group attempted'), source.index('az group create'))
+        self.assertLess(source.index('record_phase billing attempted'), source.index('az security pricing create'))
+
     def test_shared_rule_deployment_name_is_owned_and_scoped(self):
         source = (ROOT / 'scripts/deploy-lab.sh').read_text()
         self.assertIn('--name "agent365-rules-${DEPLOYMENT_ID}"', source)
@@ -49,7 +61,7 @@ class ReviewRepairs(unittest.TestCase):
     def test_rule_freshness_keeps_context_and_deduplicates_system_alerts(self):
         import re
         source = (ROOT / 'infra/sentinel-rules.bicep').read_text()
-        queries = re.findall(r"query: '''\n([\s\S]*?)\n'''", source)
+        queries = re.findall(r"query: replace\('''\n([\s\S]*?)\n'''", source)
         self.assertEqual(len(queries), 5)
         for query in queries:
             self.assertIn('FirstIngested=min(IngestedAt)', query)
@@ -59,10 +71,10 @@ class ReviewRepairs(unittest.TestCase):
         self.assertIn('LastIngested > ago(15m)', queries[2])
 
     def test_summary_names_the_volume_test_instead_of_promising_a_duration(self):
-        # "all" includes the 200-request wallet-attack scenario, whose run time
+        # "all" excludes the 200-request wallet-attack scenario, whose run time
         # depends on the deployment's throughput.
         source = (ROOT / 'scripts/deploy-lab.sh').read_text()
         summary = source.split('cat <<SUMMARY', 1)[1].split('\nSUMMARY', 1)[0]
         self.assertIn('attacks/run_attack.py all', summary)
-        self.assertIn('200-request', summary)
+        self.assertIn('excludes the optional 200-request', summary)
         self.assertNotRegex(summary, r'takes ~?\d+ minutes?')

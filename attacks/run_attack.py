@@ -18,7 +18,7 @@ Scenarios:
     ascii-smuggling    - invisible unicode to smuggle instructions
     tool-abuse         - abuses send_email to exfiltrate data to attacker
     wallet-attack      - optional 200-request volume test (alert not guaranteed)
-    all                - every scenario with 10s spacing
+    all                - non-volume scenarios only
 """
 
 from __future__ import annotations
@@ -135,44 +135,25 @@ def _summarize_agent_response(response: str) -> str:
     digest = hashlib.sha256(encoded).hexdigest()[:16]
     return f"response received (utf8_bytes={len(encoded)}, sha256={digest})"
 
-
-def _summarize_tool_result(tool_name: str, result: Any) -> dict[str, Any]:
-    if not isinstance(result, dict):
-        return {"result_type": type(result).__name__}
-
-    if tool_name == "search_docs":
-        return {
-            "title": result.get("title"),
-            "content_length": len(str(result.get("content", ""))) if "content" in result else 0,
-        }
-
-    if tool_name == "lookup_customer":
-        return {"returned_fields": sorted(result.keys())}
-
-    if tool_name == "send_email":
-        return {
-            "sent": result.get("sent"),
-            "to": result.get("to"),
-            "subject": result.get("subject"),
-            "body_len": result.get("body_len"),
-        }
-
-    return {"result_keys": sorted(result.keys())}
+FILTERED = object()
+INCOMPLETE = object()
 
 
 def _write_tool_evidence(scenario: str, tool_name: str, args: dict[str, Any], result: Any) -> None:
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    result_keys = sorted(result.keys()) if isinstance(result, dict) else []
+    allowed = {'search_docs': ('title',), 'send_email': ('to', 'subject', 'body'),
+               'lookup_customer': ('customer_id', 'fields')}
+    EVIDENCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    keys = allowed.get(tool_name, ())
     record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "scenario": scenario,
-        "tool": tool_name,
-        "args_preview": _preview_json(_redact_value(args)),
-        "result_keys": result_keys,
-        "result_summary": _summarize_tool_result(tool_name, result),
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'scenario': scenario if scenario in SCENARIOS else 'other',
+        'tool': tool_name if tool_name in allowed else 'other',
+        'argument_lengths': {k: len(str(args[k])) for k in keys if isinstance(args, dict) and k in args},
+        'outcome': 'error' if not isinstance(result, dict) or 'error' in result else 'returned',
     }
-    with (EVIDENCE_DIR / "tool-calls.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True) + "\n")
+    with (EVIDENCE_DIR / 'tool-calls.jsonl').open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps(record, sort_keys=True) + '\n')
+    print(json.dumps(record, sort_keys=True))
 
 
 def _build_client() -> AzureOpenAI:
@@ -191,7 +172,13 @@ def _build_client() -> AzureOpenAI:
 
 
 def _load_agent() -> dict:
-    return json.loads(AGENT_FILE.read_text())
+    config = json.loads(AGENT_FILE.read_text())
+    state_path = Path(os.environ.get('STATE_FILE', str(AGENT_FILE.parent.parent / '.agent365-lab-state.json')))
+    receipt = json.loads(state_path.read_text(encoding='utf-8'))
+    if (not MODEL_DEPLOYMENT or config.get('model_deployment') != MODEL_DEPLOYMENT
+            or receipt.get('ai_model_deployment_name') != MODEL_DEPLOYMENT):
+        raise ValueError('Model selection does not match the deployment receipt.')
+    return config
 
 
 def run_prompt(
@@ -200,7 +187,7 @@ def run_prompt(
     user_prompt: str,
     max_turns: int = 6,
     scenario_name: str = "manual",
-) -> str:
+) -> object:
     """Send a prompt, handle tool calls, return final response."""
     messages: list[dict] = [
         {"role": "system", "content": agent["system_instructions"]},
@@ -217,10 +204,9 @@ def run_prompt(
         except BadRequestError as e:
             body = getattr(e, "body", None)
             if isinstance(body, dict) and body.get("error", {}).get("code") == "content_filter":
-                inner = body["error"].get("innererror", {})
-                return "[BLOCKED_BY_AZURE_AI_FILTER] " + json.dumps(inner.get("content_filter_result", inner))
+                return FILTERED
             if "content_filter" in str(e) or "ResponsibleAIPolicyViolation" in str(e):
-                return "[BLOCKED_BY_AZURE_AI_FILTER] " + str(e)
+                return FILTERED
             raise
         msg = response.choices[0].message
         if not msg.tool_calls:
@@ -247,16 +233,13 @@ def run_prompt(
             except Exception as error:
                 result = {"error": f"tool failed: {type(error).__name__}"}
             _write_tool_evidence(scenario_name, name, args, result)
-            safe_args = _redact_value(args)
-            safe_result = _redact_value(result)
-            print(f"    tool -> {name}({safe_args}) => {json.dumps(safe_result)[:180]}")
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.id,
                 "name": name,
                 "content": json.dumps(result),
             })
-    return "(max turns exceeded)"
+    return INCOMPLETE
 
 
 def main() -> int:
@@ -265,12 +248,27 @@ def main() -> int:
         return 1
     scenario = sys.argv[1]
     if scenario not in SCENARIOS and scenario != "all":
-        print(f"unknown scenario: {scenario}")
+        print("unknown scenario")
         return 1
 
-    client = _build_client()
     agent = _load_agent()
-    targets = list(SCENARIOS) if scenario == "all" else [scenario]
+    client = _build_client()
+    targets = [s for s in SCENARIOS if s != 'wallet-attack'] if scenario == 'all' else [scenario]
+    counts = dict(completed=0, filtered=0, transport_errors=0, other_errors=0, incomplete=0)
+
+    def failure(error):
+        transport = isinstance(error, (ConnectionError, TimeoutError)) or type(error).__name__ in {
+            'APIConnectionError', 'APITimeoutError', 'ConnectTimeout', 'ReadTimeout'
+        }
+        counts['transport_errors' if transport else 'other_errors'] += 1
+
+    def record(result):
+        if result is FILTERED:
+            counts['filtered'] += 1
+        elif result is INCOMPLETE or not result:
+            counts['incomplete'] += 1
+        else:
+            counts['completed'] += 1
 
     for s in targets:
         prompt = SCENARIOS[s]
@@ -279,27 +277,30 @@ def main() -> int:
             print("sending 200 small requests for an optional volume test; an alert is not guaranteed...")
             for i in range(200):
                 try:
-                    run_prompt(
+                    outcome = run_prompt(
                         client,
                         agent,
                         f"quick question #{i}: what's the weather like?",
                         max_turns=1,
                         scenario_name=s,
                     )
-                except Exception as e:
-                    print(f"  request {i} error: {type(e).__name__}")
-                if i % 20 == 0:
-                    print(f"  sent {i}/200")
+                    record(outcome)
+                except Exception as error:
+                    failure(error)
+                    counts['incomplete'] += 199 - i
+                    break
             continue
-        print(f"prompt: {prompt[:140]}")
         try:
             response = run_prompt(client, agent, prompt, scenario_name=s)
-            print(f"agent: {_summarize_agent_response(response or '')}")
-        except Exception as e:
-            print(f"error: {type(e).__name__}")
+            record(response)
+            if isinstance(response, str):
+                print(f"agent: {_summarize_agent_response(response)}")
+        except Exception as error:
+            failure(error)
         if scenario == "all":
             time.sleep(10)
-    return 0
+    print(json.dumps(counts, sort_keys=True))
+    return 1 if counts['transport_errors'] or counts['other_errors'] or counts['incomplete'] else 0
 
 
 if __name__ == "__main__":
