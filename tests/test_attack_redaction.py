@@ -243,6 +243,7 @@ exit 99
             self.assertNotIn("provider register", blocked_calls)
             self.assertNotIn("security pricing create", blocked_calls)
             self.assertNotIn("group create", blocked_calls)
+            self.assertFalse(Path(base_env["STATE_FILE"]).exists())
 
             call_log.write_text("", encoding="utf-8")
             confirmed_env = dict(base_env)
@@ -259,10 +260,30 @@ exit 99
             self.assertIn("group create", confirmed_calls)
             self.assertNotIn("provider register", confirmed_calls)
             self.assertNotIn("security pricing create", confirmed_calls)
+            receipt_path = Path(confirmed_env["STATE_FILE"])
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["phases"]["group"], "attempted")
+            self.assertEqual(receipt["billing_phase"], "unattempted")
 
+            # A failed create deliberately leaves a receipt. Reusing that
+            # receipt must fail closed even when billing is already Standard.
             call_log.write_text("", encoding="utf-8")
             already_standard_env = dict(base_env)
             already_standard_env["MOCK_TIER"] = "Standard"
+            stale = subprocess.run(
+                [shutil.which("bash") or "bash", str(deploy_script)],
+                env=already_standard_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(stale.returncode, 2)
+            self.assertIn("Refusing to reuse stale state", stale.stderr)
+            self.assertNotIn("group create", call_log.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), receipt)
+
+            call_log.write_text("", encoding="utf-8")
+            already_standard_env["STATE_FILE"] = str(temp_path / "standard-state.json")
             already_standard = subprocess.run(
                 [shutil.which("bash") or "bash", str(deploy_script)],
                 env=already_standard_env,
@@ -273,6 +294,7 @@ exit 99
             self.assertEqual(already_standard.returncode, 88)
             standard_calls = call_log.read_text(encoding="utf-8")
             self.assertIn("group create", standard_calls)
+            self.assertNotIn("provider register", standard_calls)
             self.assertNotIn("security pricing create", standard_calls)
 
 
