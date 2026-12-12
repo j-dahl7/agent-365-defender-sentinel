@@ -1,4 +1,10 @@
+<p align="center">
+  <a href="https://nineliveszerotrust.com/"><img src="https://raw.githubusercontent.com/j-dahl7/j-dahl7/7f740e91fb563554111dc37f13e59f8d0e969581/assets/nine-lives-banner.png" width="100%" alt="Nine Lives, Zero Trust — Curiosity Verified." /></a>
+</p>
+
 # Agent 365 Defender Lab
+
+[Companion article](https://nineliveszerotrust.com/blog/agent-365-defender-playbook/) · [Lab guide](https://nineliveszerotrust.com/labs/agent-365-defender/)
 
 Validate Microsoft Defender and Sentinel detections for an Azure AI
 model-backed, tool-using application in the Microsoft Agent 365 era.
