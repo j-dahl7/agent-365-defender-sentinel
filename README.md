@@ -142,15 +142,22 @@ Install the pinned Python dependencies and deploy:
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install --require-hashes -r requirements.txt
+```
 
+Preview the target separately.
+
+```bash
 # Read-only ownership, collision, workspace, and billing preview.
 PLAN_ONLY=true ./scripts/deploy-lab.sh
+```
 
-# Live deployment after reviewing the preview.
+Review the preview and intended billing before deploying.
+
+```bash
 ./scripts/deploy-lab.sh
 ```
 
-`PLAN_ONLY=true` performs the Azure and Sentinel ownership/collision reads but makes no cloud, package, agent, or local-state changes. A live first deployment refuses an existing resource group or colliding Sentinel rule, creates an owner-tagged resource group, and writes `.agent365-lab-state.json`. Reruns require that exact manifest, resource-group ID, ownership tags, workspace ID, deployment ID, and all existing rule markers to agree.
+`PLAN_ONLY=true` performs the Azure and Sentinel ownership/collision reads but makes no cloud, package, agent, or local-state changes. A live first deployment refuses an existing resource group or colliding Sentinel rule, stages a private receipt before creating the owner-tagged group and updates `.agent365-lab-state.json`. Reruns require that exact manifest, resource-group ID, ownership tags, workspace ID, deployment ID, and all existing rule markers to agree.
 
 This revision intentionally uses a `v2` ownership marker and new model-level
 rule identities. If you have a `v1` deployment, check out the exact older
@@ -211,6 +218,8 @@ The Bicep template deploys five scheduled analytics rules:
 4. `LAB - Azure AI Model Credential Theft` — matches `AI.Azure_CredentialTheftAttempt`
 5. `LAB - Azure AI Model/Application Anomalous Activity` — matches documented anomalous-tool, wallet-abuse, and access-anomaly IDs
 
+Each of the five rules requires SecurityAlert.ResourceId to equal the full deployed Cognitive Services account ID. For a standalone query replace __LAB_ACCOUNT_B64__ with the base64-encoded UTF-8 account ID. Rows without an exact ID, including child-resource IDs, need separate review. Validate actual field coverage before relying on alerts. Burst counts use that account ID, never the display label.
+
 The rules deduplicate `SystemAlertId` within each lookback and retain the first ingestion time before correlation. A fresh-evidence gate limits repeated overlapping matches while preserving older burst context. This is not an exactly-once guarantee: scheduler jitter, late source data, updated alerts, and missing IDs require tenant validation.
 
 The rules correlate Defender `SecurityAlert` records by exact `AlertType`; they
@@ -236,12 +245,19 @@ For short validation runs, this is typically far cheaper than an AKS cluster lab
 ```bash
 # Read-only, manifest-backed cleanup preview.
 PLAN_ONLY=true ./scripts/cleanup.sh
+```
 
-# Delete only the exact provenance-verified rules and resource group.
+After verifying every target, delete the owned resources.
+
+```bash
 ./scripts/cleanup.sh
 ```
 
 Cleanup requires the deployment-generated `.agent365-lab-state.json`, verifies the active tenant/subscription, the exact resource-group ID and tags, and every present rule's ID, display name, and deployment marker before the first delete. It fails closed on any mismatch or Azure error, retains the state file for asynchronous deletion verification and safe retry, does not delete the shared Sentinel workspace, and does not disable the subscription-level Defender for AI Services plan.
+
+Keep the private deployment journal through any interruption. Before a group is verified, check its exact ID, owner and deployment tags in the subscription activity history. For interrupted provider registration or infrastructure, inventory the deployment outputs, account and model with the resource owner. Never infer missing ownership from names. Stop and reconcile before rerunning. For an attempted billing change without confirmation, check subscription activity, the current AI tier and affected workloads immediately. Cleanup never restores shared pricing. For interrupted agent creation or rule deployment, verify the local config and each exact rule marker. Run the read-only cleanup preview after resolving ambiguity. Partial deployments can incur charges.
+
+The aggregate exercise excludes the optional paid volume exercise. Failures and incomplete requests return a nonzero status. Tool evidence contains allowlisted metadata only. Keep the evidence directory private.
 
 The manifest records whether this lab enabled the Defender plan and its prior tier. Cleanup surfaces that metadata but does not restore shared pricing automatically; another workload or administrator may depend on the current setting. The plan change now happens only after resource/model deployment succeeds, and local package installation plus operator/model preflights happen before cloud writes.
 

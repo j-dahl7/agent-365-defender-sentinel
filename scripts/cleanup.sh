@@ -133,7 +133,16 @@ fetch_all_rules() {
   jq -cn --argjson value "$all_values" '{value: $value}'
 }
 
-DEFENDER_ENABLED_BY_LAB="$(jq -r '.defender_ai_enabled_by_lab // false' "$STATE_FILE")"
+BILLING_PHASE="$(jq -r '.billing_phase // "unknown"' "$STATE_FILE")"
+case "$BILLING_PHASE" in
+  attempted|unknown) echo 'WARNING: Billing change is ambiguous. Check subscription activity and the live AI tier with its owner. Cleanup leaves pricing unchanged.' >&2 ;;
+  unattempted|confirmed|unchanged) ;;
+  *) fail 'Invalid recorded billing phase.' ;;
+esac
+DEFENDER_ENABLED_BY_LAB="$(jq -r '.defender_ai_enabled_by_lab' "$STATE_FILE")"
+if [ "$DEFENDER_ENABLED_BY_LAB" = null ]; then
+  fail 'Missing billing receipt. Review the legacy manifest and subscription billing independently.'
+fi
 case "$DEFENDER_ENABLED_BY_LAB" in true|false) ;; *) fail 'Invalid recorded Defender billing metadata.' ;; esac
 if [ "$DEFENDER_ENABLED_BY_LAB" = 'true' ]; then
   PRIOR_TIER="$(jq -er '.defender_ai_prior_tier | strings | select(. == "Free" or . == "Standard")' "$STATE_FILE")"

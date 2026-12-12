@@ -48,19 +48,28 @@ class DefenderDetectionContractTests(unittest.TestCase):
         bicep = BICEP_PATH.read_text(encoding="utf-8")
         self.assertEqual(bicep.count("entityType: 'AzureResource'"), 5)
         self.assertEqual(bicep.count("identifier: 'ResourceId'"), 5)
-        self.assertEqual(bicep.count("columnName: 'CompromisedEntity'"), 5)
+        self.assertEqual(bicep.count("columnName: 'AccountId'"), 5)
         self.assertNotIn("entityType: 'CloudApplication'", bicep)
 
     def test_standalone_rule_bodies_match_every_deployed_query(self):
         kql = KQL_PATH.read_text(encoding="utf-8")
         bicep = BICEP_PATH.read_text(encoding="utf-8")
         standalone = re.findall(r"// Rule \d+:[^\n]*\n(.*?)(?=\n// (?:Rule|Hunting):?|\Z)", kql, re.S)
-        deployed = re.findall(r"query:\s*'''(.*?)'''", bicep, re.S)
+        deployed = re.findall(r"query:\s*replace\('''(.*?)'''", bicep, re.S)
         self.assertEqual(len(standalone), 5)
         self.assertEqual(len(deployed), 5)
         for number, (left, right) in enumerate(zip(standalone, deployed), 1):
             with self.subTest(rule=number):
                 self.assertEqual(" ".join(left.split()), " ".join(right.split()))
+
+    def test_exact_account_scope_ignores_display_labels(self):
+        for src in (KQL_PATH, BICEP_PATH):
+            text = src.read_text()
+            self.assertEqual(text.count('isnotempty(AccountId) and AccountId =='), 5)
+            self.assertEqual(text.count('by AccountId'), 2)
+            self.assertNotIn('by CompromisedEntity', text)
+        alerts = [('1', '', 'a'), ('2', '', 'b'), ('3', 'matching', ''), ('1', '', 'a')]
+        self.assertEqual({i for i, label, rid in alerts if rid and rid == 'a'}, {'1'})
 
     def test_readme_separates_model_and_agent_365_coverage(self):
         readme = README_PATH.read_text(encoding="utf-8")
