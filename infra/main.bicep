@@ -14,8 +14,11 @@ param suffix string = uniqueString(resourceGroup().id)
 @description('Log Analytics workspace resource ID for Sentinel correlation.')
 param sentinelWorkspaceId string
 
-@description('Object ID of the lab operator - receives AzureML Data Scientist on the Foundry project, not Owner.')
+@description('Object ID of the lab operator - receives model access and, if selected, AzureML Data Scientist on the project.')
 param operatorObjectId string
+
+@description('Also provision the optional classic Foundry hub, dependencies and project grants.')
+param deployFoundryScaffolding bool = false
 
 @description('Explicit reviewed GA model. Verify tool-call support before running this lab; no automatic replacement is selected.')
 @minLength(1)
@@ -43,7 +46,7 @@ var acrName = 'agent365acr${take(suffix, 8)}'
 
 // ---- Core dependencies ----
 
-resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = if (deployFoundryScaffolding) {
   name: storageName
   location: location
   sku: {
@@ -54,11 +57,11 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     allowBlobPublicAccess: false
     supportsHttpsTrafficOnly: true
     minimumTlsVersion: 'TLS1_2'
-    allowSharedKeyAccess: true
+    allowSharedKeyAccess: false
   }
 }
 
-resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {
+resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = if (deployFoundryScaffolding) {
   name: kvName
   location: location
   properties: {
@@ -74,7 +77,7 @@ resource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
-resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
+resource appInsights 'Microsoft.Insights/components@2020-02-02' = if (deployFoundryScaffolding) {
   name: appInsightsName
   location: location
   kind: 'web'
@@ -87,7 +90,7 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
 // Basic tier is sufficient for this lab. The ACR is scaffolding for the future
 // hosted-agent container path; the current attack loop talks to Azure OpenAI
 // chat completions directly and does not pull any images from this registry.
-resource acr 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = {
+resource acr 'Microsoft.ContainerRegistry/registries@2023-11-01-preview' = if (deployFoundryScaffolding) {
   name: acrName
   location: location
   sku: {
@@ -172,7 +175,7 @@ resource aiServicesDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01
 
 // ---- Foundry Hub + Project ----
 
-resource hub 'Microsoft.MachineLearningServices/workspaces@2024-10-01' = {
+resource hub 'Microsoft.MachineLearningServices/workspaces@2024-10-01' = if (deployFoundryScaffolding) {
   name: hubName
   location: location
   kind: 'Hub'
@@ -196,7 +199,7 @@ resource hub 'Microsoft.MachineLearningServices/workspaces@2024-10-01' = {
   }
 }
 
-resource project 'Microsoft.MachineLearningServices/workspaces@2024-10-01' = {
+resource project 'Microsoft.MachineLearningServices/workspaces@2024-10-01' = if (deployFoundryScaffolding) {
   name: projectName
   location: location
   kind: 'Project'
@@ -214,9 +217,9 @@ resource project 'Microsoft.MachineLearningServices/workspaces@2024-10-01' = {
   }
 }
 
-// ---- RBAC: operator owns the project, project pulls ACR ----
+// ---- Optional project RBAC and required model access ----
 
-resource ownerRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+resource projectDataScientist 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployFoundryScaffolding) {
   name: guid(project.id, operatorObjectId, 'AzureMLDataScientist')
   scope: project
   properties: {
@@ -227,22 +230,22 @@ resource ownerRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01
   }
 }
 
-resource acrPullProject 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+resource acrPullProject 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployFoundryScaffolding) {
   name: guid(acr.id, project.id, 'AcrPull')
   scope: acr
   properties: {
-    principalId: project.identity.principalId
+    principalId: project!.identity.principalId
     // AcrPull
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')
     principalType: 'ServicePrincipal'
   }
 }
 
-resource openAIUserProject 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+resource openAIUserProject 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployFoundryScaffolding) {
   name: guid(aiServices.id, project.id, 'CognitiveServicesOpenAIUser')
   scope: aiServices
   properties: {
-    principalId: project.identity.principalId
+    principalId: project!.identity.principalId
     // Cognitive Services OpenAI User
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd')
     principalType: 'ServicePrincipal'
@@ -261,11 +264,11 @@ resource openAIUserOperator 'Microsoft.Authorization/roleAssignments@2022-04-01'
 
 // ---- Outputs ----
 
-output hubId string = hub.id
-output projectId string = project.id
-output projectName string = project.name
+output hubId string = deployFoundryScaffolding ? hub!.id : ''
+output projectId string = deployFoundryScaffolding ? project!.id : ''
+output projectName string = deployFoundryScaffolding ? project!.name : ''
 output aiServicesEndpoint string = aiServices.properties.endpoint
 output aiServicesName string = aiServices.name
 output aiServicesId string = aiServices.id
 output openAIDeploymentName string = modelDeployment.name
-output acrLoginServer string = acr.properties.loginServer
+output acrLoginServer string = deployFoundryScaffolding ? acr!.properties.loginServer : ''

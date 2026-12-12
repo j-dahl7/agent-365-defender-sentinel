@@ -67,6 +67,12 @@ done
 case "$MODEL_SKU" in Standard|GlobalStandard|DataZoneStandard) ;; *) fail 'Unsupported model SKU; choose Standard, GlobalStandard, or DataZoneStandard explicitly.' ;; esac
 [[ "$MODEL_CAPACITY" =~ ^[1-9][0-9]{0,5}$ ]] || fail 'MODEL_CAPACITY must be a positive integer.'
 
+ENABLE_RULES="${ENABLE_RULES:-false}"
+DEPLOY_FOUNDRY_SCAFFOLDING="${DEPLOY_FOUNDRY_SCAFFOLDING:-false}"
+for flag in "$ENABLE_RULES" "$DEPLOY_FOUNDRY_SCAFFOLDING"; do
+  case "$flag" in true|false) ;; *) fail 'ENABLE_RULES and DEPLOY_FOUNDRY_SCAFFOLDING must be true or false.' ;; esac
+done
+
 case "$PLAN_ONLY" in
   true|false) ;;
   *) fail 'PLAN_ONLY must be true or false.' ;;
@@ -159,28 +165,7 @@ else
 fi
 
 echo '=== [1/8] Preflighting all Sentinel rule identities ==='
-RULES_URL="$SENTINEL_WS_ID/providers/Microsoft.SecurityInsights/alertRules?api-version=$RULE_API_VERSION"
-
-fetch_all_rules() {
-  local page_url="$RULES_URL"
-  local page_json page_values next_url
-  local all_values='[]'
-  local page_count=0
-
-  while [ -n "$page_url" ]; do
-    page_count=$((page_count + 1))
-    [ "$page_count" -le 100 ] || fail 'Sentinel analytics-rule pagination exceeded 100 pages.'
-    page_json="$(az rest --method GET --url "$page_url" --output json)"
-    jq -e '.value | type == "array"' <<< "$page_json" >/dev/null || fail 'Sentinel returned an invalid analytics-rule inventory page.'
-    page_values="$(jq -c '.value' <<< "$page_json")"
-    all_values="$(jq -cn --argjson existing "$all_values" --argjson page "$page_values" '$existing + $page')"
-    next_url="$(jq -r '.nextLink // empty' <<< "$page_json")"
-    [ "$next_url" != "$page_url" ] || fail 'Sentinel returned a repeating analytics-rule nextLink.'
-    page_url="$next_url"
-  done
-
-  jq -cn --argjson value "$all_values" '{value: $value}'
-}
+source "$SCRIPT_DIR/rule-inventory.sh"
 
 RULES_JSON="$(fetch_all_rules)"
 
@@ -205,6 +190,13 @@ verify_rule_inventory() {
       actual_description="$(jq -r --arg id "$rule_id" '.value[] | select(.name == $id) | .properties.description // ""' <<< "$inventory")"
       [ "$actual_name" = "$display_name" ] || fail "Sentinel rule '$rule_id' has an unexpected display name. Refusing to overwrite it."
       [[ "$actual_description" == *"$ownership_text"* ]] || fail "Sentinel rule '$rule_id' is missing this deployment's ownership marker. Refusing to overwrite it."
+      current_enabled="$(jq -er --arg id "$rule_id" '.value[] | select(.name == $id) | .properties.enabled | booleans | tostring' <<< "$inventory")" ||
+        fail 'Cannot determine the enabled state of an existing rule.'
+      if [ "$require_owned" = 'true' ]; then
+        [ "$current_enabled" = "$ENABLE_RULES" ] || fail "Unexpected enabled state for rule '$rule_id'."
+      elif [ "$current_enabled" = 'true' ] && [ "$ENABLE_RULES" != 'true' ]; then
+        fail "Rule '$rule_id' is active. Review the deployed queries before opting into enabled rules or manually disabling them."
+      fi
     elif [ "$require_owned" = 'true' ]; then
       fail "Sentinel deployment did not return expected owned rule '$rule_id'."
     fi
@@ -225,7 +217,8 @@ files, packages, agents, or Sentinel rules were changed.
 Planned deployment ID: $DEPLOYMENT_ID
 Resource group:        $EXPECTED_RG_ID
 Sentinel workspace:    $SENTINEL_WS_ID
-Sentinel rules:        ${#RULE_IDS[@]} deterministic owner-marked rules
+Sentinel rules:        ${#RULE_IDS[@]} deterministic owner-marked rules, enabled=$ENABLE_RULES
+Optional Foundry resources: $DEPLOY_FOUNDRY_SCAFFOLDING
 Defender AI tier:      $CURRENT_TIER
 Reviewed model:        $MODEL_NAME $MODEL_VERSION / $MODEL_SKU / capacity $MODEL_CAPACITY
 PLAN
@@ -295,6 +288,8 @@ if [ "$NEW_RESOURCE_GROUP" = 'true' ]; then
   rm -f "$STATE_TMP"
   trap - EXIT
   record_phase group attempted
+  [ "$(az group exists --name "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" -o tsv)" = false ] ||
+    fail 'Cannot confirm resource-group absence immediately before creation. Reconcile the private receipt.'
   az group create \
     --name "$RESOURCE_GROUP" \
     --location "$LOCATION" \
@@ -319,17 +314,22 @@ fi
 
 echo '=== [3/8] Registering resource providers and configuring Defender ==='
 record_phase providers attempted
-for provider_name in Microsoft.CognitiveServices Microsoft.MachineLearningServices Microsoft.Security Microsoft.ContainerRegistry; do
-  az provider register --namespace "$provider_name" --subscription "$SUBSCRIPTION_ID" --only-show-errors >/dev/null
+providers=(Microsoft.CognitiveServices Microsoft.Security Microsoft.Insights)
+if [ "$DEPLOY_FOUNDRY_SCAFFOLDING" = true ]; then
+  providers+=(Microsoft.MachineLearningServices Microsoft.ContainerRegistry Microsoft.Storage Microsoft.KeyVault)
+fi
+for provider_name in "${providers[@]}"; do
+  az provider register --wait --namespace "$provider_name" --subscription "$SUBSCRIPTION_ID" --only-show-errors >/dev/null
 done
 record_phase providers confirmed
 record_phase infrastructure attempted
-echo '=== [4/8] Deploying infra (Foundry hub + project + OpenAI + ACR) ==='
+echo "=== [4/8] Deploying model resources (optional Foundry resources: $DEPLOY_FOUNDRY_SCAFFOLDING) ==="
 DEPLOY_OUT="$(az deployment group create \
   --resource-group "$RESOURCE_GROUP" \
   --subscription "$SUBSCRIPTION_ID" \
   --template-file "$LAB_DIR/infra/main.bicep" \
   --parameters location="$LOCATION" sentinelWorkspaceId="$SENTINEL_WS_ID" operatorObjectId="$OPERATOR_OID" \
+    deployFoundryScaffolding="$DEPLOY_FOUNDRY_SCAFFOLDING" \
     modelName="$MODEL_NAME" modelVersion="$MODEL_VERSION" modelSkuName="$MODEL_SKU" \
     modelCapacity="$MODEL_CAPACITY" modelDeploymentName="$MODEL_DEPLOYMENT_NAME" \
   --query properties.outputs \
@@ -380,6 +380,8 @@ popd >/dev/null
 record_phase agent confirmed
 
 echo '=== [6/8] Deploying owner-marked Sentinel analytics rules ==='
+RULES_JSON="$(fetch_all_rules)"
+verify_rule_inventory "$RULES_JSON" false
 record_phase rules attempted
 az deployment group create \
   --name "agent365-rules-${DEPLOYMENT_ID}" \
@@ -387,7 +389,7 @@ az deployment group create \
   --subscription "$SUBSCRIPTION_ID" \
   --template-file "$LAB_DIR/infra/sentinel-rules.bicep" \
   --parameters aiAccountId="$AI_SERVICES_ID" \
-  --parameters workspaceName="$WORKSPACE_NAME" ownerMarker="$OWNER_MARKER" deploymentId="$DEPLOYMENT_ID" \
+  --parameters enableRules="$ENABLE_RULES" workspaceName="$WORKSPACE_NAME" ownerMarker="$OWNER_MARKER" deploymentId="$DEPLOYMENT_ID" \
   --only-show-errors -o none
 
 echo '=== [7/8] Verifying Sentinel ownership postconditions ==='
@@ -401,6 +403,8 @@ cat <<SUMMARY
 
   Lab deployed successfully with provenance ID $DEPLOYMENT_ID.
   Cleanup state: $STATE_FILE
+  Sentinel rules enabled: $ENABLE_RULES
+  Automatic cleanup is disabled. Keep the receipt and review ongoing costs.
 
   Next steps:
 

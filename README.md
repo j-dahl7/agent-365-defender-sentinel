@@ -56,7 +56,8 @@ for the separate licensed agent-level path.
   connector or configure that ingestion path; a successful resource deployment
   alone does not establish alert coverage.
 - Azure CLI, Bash, `jq`, and Python 3.12 or later (the hash lock is compiled and tested for 3.12)
-- Permission to deploy resources and Sentinel analytics rules
+- Permission to create a dedicated group, register the required providers and deploy its resources. Assign only the needed role-assignment rights at the target resources. The template grants the operator Cognitive Services OpenAI User on the model account.
+- Sentinel rule-management permission on the existing workspace and separate subscription pricing authority if the paid plan needs changing
 - Regional quota and availability for an explicitly reviewed GA Chat Completions model with function-tool support
 
 An Agent 365 license is not required for this lab's model-level path. It is
@@ -78,7 +79,7 @@ Azure OpenAI chat completions
         |
         +--> tool call: lookup_customer()
         +--> tool call: search_docs()
-        +--> tool call: send_email()
+        +--> simulation only: send_email()
         |
         v
 Azure AI content filters / Defender for AI Services
@@ -95,14 +96,18 @@ Microsoft Sentinel analytics rules
 | Resource | Purpose |
 |---|---|
 | Azure AI Services | Hosts the explicitly selected, version-pinned model used by the agent loop |
-| Azure AI Foundry hub/project | Provides the Foundry workspace context for the lab |
-| Azure Container Registry | Placeholder for custom hosted-agent container images |
-| Key Vault + Storage | Foundry hub dependencies |
-| Application Insights | Runtime telemetry, linked to Sentinel workspace |
+| Optional Azure AI Foundry hub/project | Provides the Foundry workspace context for the lab |
+| Optional Azure Container Registry | Placeholder for custom hosted-agent container images |
+| Optional Key Vault + Storage | Foundry hub dependencies |
+| Optional Application Insights | Runtime telemetry, linked to Sentinel workspace |
 | AI Services diagnostic setting | Sends `Audit`, `RequestResponse`, `AzureOpenAIRequestUsage`, `Trace`, and metrics to Sentinel |
-| Sentinel analytics rules | Five scheduled rules for documented Azure AI model/application alert IDs |
+| Sentinel analytics rules | Five initially disabled rules for documented Azure AI model/application alert IDs |
 
 ## Quick Start
+
+**Arrange independent cleanup before you start.** The cleanup helper is read-only. Charges and subscription changes can outlive this run. Use an isolated, disposable group, keep the receipt private and assign an owner to verify removal. Do not share the group with other workloads.
+
+Rules start disabled. Review each query, the account scope and the alert ingestion path before enabling anything. The optional classic Foundry project and dependencies are off by default. Setting `DEPLOY_FOUNDRY_SCAFFOLDING=true` adds those resources, public endpoints and project grants including AzureML Data Scientist. Its storage disables shared-key access. Verify compatibility in your region before selecting it. Omitting that flag on a later run leaves previously created resources in place.
 
 First verify the active subscription and current shared pricing state:
 
@@ -160,10 +165,9 @@ Review the preview and intended billing before deploying.
 `PLAN_ONLY=true` performs the Azure and Sentinel ownership/collision reads but makes no cloud, package, agent, or local-state changes. A live first deployment refuses an existing resource group or colliding Sentinel rule, stages a private receipt before creating the owner-tagged group and updates `.agent365-lab-state.json`. Reruns require that exact manifest, resource-group ID, ownership tags, workspace ID, deployment ID, and all existing rule markers to agree.
 
 This revision intentionally uses a `v2` ownership marker and new model-level
-rule identities. If you have a `v1` deployment, check out the exact older
-commit recorded with its state file and run that revision's cleanup before
-deploying `v2`. The current scripts fail closed rather than adopting or
-overwriting the retired rule set.
+rule identities. For a `v1` deployment, preserve its state file and reconcile
+the recorded revision and live inventory with the resource owner before
+deploying `v2`. Do not use an older cleanup script to bypass the preview gate.
 
 Deployment inputs require `SENTINEL_WS_ID`, `MODEL_NAME`, and `MODEL_VERSION`; optional `RESOURCE_GROUP`
 (default `agent365-lab-rg`), optional `LOCATION` (default `eastus2`), and the
@@ -210,7 +214,13 @@ alert identifiers, but the published evidence does not prove they fired.
 
 ## Sentinel Rules
 
-The Bicep template deploys five scheduled analytics rules:
+The Bicep template deploys five scheduled analytics rules disabled by default. A deployment with `ENABLE_RULES=true` writes all five source queries and enables them. It replaces portal edits. A normal rerun stops if an owned rule is already enabled, to avoid silently disabling it. Check the preview first.
+
+```bash
+PLAN_ONLY=true ENABLE_RULES=true ./scripts/deploy-lab.sh
+```
+
+The following list identifies the five rules.
 
 1. `LAB - Azure AI Model Jailbreak Attempts (burst)` — correlates documented blocked and detected Prompt Shields jailbreak IDs
 2. `LAB - Azure AI Model ASCII Smuggling` — matches `AI.Azure_ASCIISmuggling`
@@ -236,7 +246,7 @@ There are no VMs or AKS nodes in this lab. Costs come from:
 - Azure AI Services token usage
 - Subscription-wide Defender for AI Services Standard coverage, including other AI resources in the subscription when this lab enables the plan
 - Log Analytics ingestion and retention
-- Minimal storage, Key Vault, ACR, and App Insights resources
+- Storage, Key Vault, ACR and App Insights if optional Foundry resources are selected
 
 For short validation runs, this is typically far cheaper than an AKS cluster lab.
 
@@ -247,13 +257,17 @@ For short validation runs, this is typically far cheaper than an AKS cluster lab
 PLAN_ONLY=true ./scripts/cleanup.sh
 ```
 
-After verifying every target, delete the owned resources.
+The cleanup helper requires explicit `PLAN_ONLY=true`. Any other value or a
+missing setting stops it before provider calls. The preview checks the active
+tenant and subscription against `.agent365-lab-state.json`, checks the group
+ID and tags if present, verifies the recorded rule markers and reports whether
+the model name appears. Group tags and matching names cannot establish ownership
+of every child. A successful preview leaves the receipt and all resources
+unchanged, including the model, Sentinel rules, group and shared pricing.
 
-```bash
-./scripts/cleanup.sh
-```
-
-Cleanup requires the deployment-generated `.agent365-lab-state.json`, verifies the active tenant/subscription, the exact resource-group ID and tags, and every present rule's ID, display name, and deployment marker before the first delete. It fails closed on any mismatch or Azure error, retains the state file for asynchronous deletion verification and safe retry, does not delete the shared Sentinel workspace, and does not disable the subscription-level Defender for AI Services plan.
+Review every resource, dependency and ongoing charge with the owner. Check the
+exact rule IDs in the shared workspace separately. Keep the private receipt
+until the owners verify independent cleanup. Stop if ownership is unclear.
 
 Keep the private deployment journal through any interruption. Before a group is verified, check its exact ID, owner and deployment tags in the subscription activity history. For interrupted provider registration or infrastructure, inventory the deployment outputs, account and model with the resource owner. Never infer missing ownership from names. Stop and reconcile before rerunning. For an attempted billing change without confirmation, check subscription activity, the current AI tier and affected workloads immediately. Cleanup never restores shared pricing. For interrupted agent creation or rule deployment, verify the local config and each exact rule marker. Run the read-only cleanup preview after resolving ambiguity. Partial deployments can incur charges.
 
@@ -261,7 +275,9 @@ The aggregate exercise excludes the optional paid volume exercise. Failures and 
 
 The manifest records whether this lab enabled the Defender plan and its prior tier. Cleanup surfaces that metadata but does not restore shared pricing automatically; another workload or administrator may depend on the current setting. The plan change now happens only after resource/model deployment succeeds, and local package installation plus operator/model preflights happen before cloud writes.
 
-When the manifest includes a complete verified model-deployment identity, cleanup deletes that deployment before requesting group deletion to release its quota. Account and vault soft-delete name reservations can outlive resource-group deletion. For a fresh lab after cleanup, use a new resource-group name and a separate state-file path, or explicitly review provider-supported recovery of the old resources. No automatic purge is introduced, and exact provider release timing is not guaranteed by this script.
+Model quota can remain allocated, and account and vault names can stay reserved
+after independent cleanup. Verify quota and billing separately before starting
+another lab. Use a new resource-group name and a separate state-file path.
 
 Cleanup never purges a Key Vault. The legacy `PURGE_KEYVAULT_NAME` and `CONFIRM_KEYVAULT_PURGE` environment controls are rejected before any Azure calls, including when the resource group is absent. Unset them before running cleanup. Soft-deleted vaults retain their configured recovery window and can temporarily reserve their names. Any irreversible purge is a separate manual Azure-owner operation requiring independent verification of the exact deleted vault and its retention/purge-protection policy; this helper provides no purge shortcut.
 
@@ -293,4 +309,4 @@ Offline repairs add model/operator/dependency preflights, safer billing order, t
 
 Runtime dependency inputs live in `requirements.in`; pip-compile's hashed output is `requirements.txt`, allowing Dependabot to update the supported pair. Regenerate with Python 3.12 and the command recorded in the lock header; review major SDK changes separately. Bash entry points are syntax-checked individually; Windows users should run them in a supported Unix environment such as WSL with Python 3.12, Azure CLI and jq.
 
-The classic Foundry scaffolding remains intentional future-work infrastructure. The unsupported synthetic projectEndpoint output has been removed; it was not a usable Azure ML endpoint. No automatic resource-topology or authentication migration is implied.
+The classic Foundry resources are opt-in and remain outside the model-only test path. The unsupported synthetic projectEndpoint output has been removed; it was not a usable Azure ML endpoint. No automatic resource-topology or authentication migration is implied.

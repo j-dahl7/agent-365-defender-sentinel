@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# Safely tears down only provenance-verified Agent 365 lab resources.
-#
-# Optional controls:
-#   STATE_FILE - deployment manifest (default: <lab>/.agent365-lab-state.json)
-#   PLAN_ONLY  - true performs all ownership reads but no deletions
-#
-# The state file is intentionally retained after cleanup so an interrupted or
-# asynchronous resource-group deletion can be verified and safely retried.
+# Read-only Agent 365 inventory. The manifest cannot prove ownership of every
+# child in the resource group. Preserve all resources and the original receipt.
+# Required: PLAN_ONLY=true
+# Optional: STATE_FILE (defaults to <lab>/.agent365-lab-state.json)
 
 set -euo pipefail
 
@@ -44,6 +40,9 @@ if [ "${PURGE_KEYVAULT_NAME+x}" = x ] || [ "${CONFIRM_KEYVAULT_PURGE+x}" = x ]; 
   fail 'Automated Key Vault purge is no longer supported. Unset PURGE_KEYVAULT_NAME and CONFIRM_KEYVAULT_PURGE before cleanup; soft-delete retention is preserved.'
 fi
 
+# Do not turn a previous live cleanup request into a successful no-op.
+[ "$PLAN_ONLY" = 'true' ] || fail 'Cleanup is preview only. Set PLAN_ONLY=true. Child ownership is unverified. No resources were deleted.'
+
 normalize_id() {
   printf '%s' "${1%/}" | tr '[:upper:]' '[:lower:]'
 }
@@ -51,11 +50,6 @@ normalize_id() {
 for command_name in az jq; do
   command -v "$command_name" >/dev/null 2>&1 || fail "Required command '$command_name' was not found."
 done
-
-case "$PLAN_ONLY" in
-  true|false) ;;
-  *) fail 'PLAN_ONLY must be true or false.' ;;
-esac
 
 [ -f "$STATE_FILE" ] || fail "Deployment provenance file '$STATE_FILE' is required. Refusing name-based cleanup."
 
@@ -109,29 +103,8 @@ if [ "$RG_EXISTS" = 'true' ]; then
   [ "$ACTUAL_DEPLOYMENT" = "$DEPLOYMENT_ID" ] || fail 'Live resource group is missing the exact deployment provenance tag.'
 fi
 
-echo 'Preflighting all exact Sentinel rule IDs before deletion...'
-RULES_URL="$SENTINEL_WS_ID/providers/Microsoft.SecurityInsights/alertRules?api-version=$RULE_API_VERSION"
-
-fetch_all_rules() {
-  local page_url="$RULES_URL"
-  local page_json page_values next_url
-  local all_values='[]'
-  local page_count=0
-
-  while [ -n "$page_url" ]; do
-    page_count=$((page_count + 1))
-    [ "$page_count" -le 100 ] || fail 'Sentinel analytics-rule pagination exceeded 100 pages.'
-    page_json="$(az rest --method GET --url "$page_url" --output json)"
-    jq -e '.value | type == "array"' <<< "$page_json" >/dev/null || fail 'Sentinel returned an invalid analytics-rule inventory page.'
-    page_values="$(jq -c '.value' <<< "$page_json")"
-    all_values="$(jq -cn --argjson existing "$all_values" --argjson page "$page_values" '$existing + $page')"
-    next_url="$(jq -r '.nextLink // empty' <<< "$page_json")"
-    [ "$next_url" != "$page_url" ] || fail 'Sentinel returned a repeating analytics-rule nextLink.'
-    page_url="$next_url"
-  done
-
-  jq -cn --argjson value "$all_values" '{value: $value}'
-}
+echo 'Checking the recorded Sentinel rule IDs...'
+source "$SCRIPT_DIR/rule-inventory.sh"
 
 BILLING_PHASE="$(jq -r '.billing_phase // "unknown"' "$STATE_FILE")"
 case "$BILLING_PHASE" in
@@ -152,7 +125,7 @@ fi
 
 RULES_JSON="$(fetch_all_rules)"
 
-OWNED_RULE_IDS=()
+MATCHING_RULE_COUNT=0
 for index in "${!EXPECTED_RULE_IDS[@]}"; do
   rule_id="${EXPECTED_RULE_IDS[$index]}"
   expected_name="${EXPECTED_RULE_NAMES[$index]}"
@@ -168,77 +141,33 @@ for index in "${!EXPECTED_RULE_IDS[@]}"; do
   actual_description="$(jq -r --arg id "$rule_id" '.value[] | select(.name == $id) | .properties.description // ""' <<< "$RULES_JSON")"
   [ "$actual_name" = "$expected_name" ] || fail "Rule '$rule_id' has an unexpected display name. No resources were deleted."
   [[ "$actual_description" == *"$ownership_text"* ]] || fail "Rule '$rule_id' is not owned by deployment '$DEPLOYMENT_ID'. No resources were deleted."
-  OWNED_RULE_IDS+=("$rule_id")
+  MATCHING_RULE_COUNT=$((MATCHING_RULE_COUNT + 1))
 done
 
-DELETE_MODEL=false
+MODEL_PRESENT='not checked'
 if [ "$RG_EXISTS" = 'true' ]; then
   jq -e '[.ai_model_deployment_name, .ai_services_name, .ai_services_id] | all(type == "string" and length > 0)' "$STATE_FILE" >/dev/null || fail 'Legacy or partial model ownership metadata: no resources were deleted. While the owned resource group exists, review its exact AI account and model deployment manually and restore verified ownership fields before retrying. Do not guess or adopt model names.'
   AI_NAME="$(jq -er '.ai_services_name' "$STATE_FILE")"
   AI_ID="$(jq -er '.ai_services_id' "$STATE_FILE")"
-  MODEL_NAME_TO_DELETE="$(jq -er '.ai_model_deployment_name' "$STATE_FILE")"
+  RECORDED_MODEL="$(jq -er '.ai_model_deployment_name' "$STATE_FILE")"
   [[ "$AI_NAME" =~ ^agent365ais[a-z0-9]{6}$ ]] || fail 'Invalid AI account ownership name.'
-  [[ "$MODEL_NAME_TO_DELETE" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || fail 'Invalid model deployment ownership name.'
+  [[ "$RECORDED_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || fail 'Invalid model deployment ownership name.'
   [ "$(normalize_id "$AI_ID")" = "$(normalize_id "$RESOURCE_GROUP_ID/providers/Microsoft.CognitiveServices/accounts/$AI_NAME")" ] || fail 'AI account is outside the owned group.'
   DEPLOYMENTS="$(az cognitiveservices account deployment list --resource-group "$RESOURCE_GROUP" --name "$AI_NAME" --subscription "$SUBSCRIPTION_ID" --output json)"
   jq -e 'type == "array"' <<< "$DEPLOYMENTS" >/dev/null || fail 'Invalid model deployment inventory.'
-  MODEL_COUNT="$(jq --arg name "$MODEL_NAME_TO_DELETE" '[.[] | select(.name == $name)] | length' <<< "$DEPLOYMENTS")"
+  MODEL_COUNT="$(jq --arg name "$RECORDED_MODEL" '[.[] | select(.name == $name)] | length' <<< "$DEPLOYMENTS")"
   [ "$MODEL_COUNT" -le 1 ] || fail 'Ambiguous model deployment inventory.'
-  if [ "$MODEL_COUNT" -eq 1 ]; then DELETE_MODEL=true; fi
+  if [ "$MODEL_COUNT" -eq 1 ]; then MODEL_PRESENT=true; else MODEL_PRESENT=false; fi
 fi
 
-if [ "$PLAN_ONLY" = 'true' ]; then
-  cat <<PLAN
+cat <<PLAN
 
-Ownership preflight passed. PLAN_ONLY=true; no resources were deleted.
-Deployment ID:       $DEPLOYMENT_ID
-Owned rules present: ${#OWNED_RULE_IDS[@]}
-Owned resource group present: $RG_EXISTS
-State retained:      $STATE_FILE
+Read-only preview complete. PLAN_ONLY=true. No resources were deleted.
+Deployment ID: $DEPLOYMENT_ID
+Matching rules present: $MATCHING_RULE_COUNT
+Recorded resource group present: $RG_EXISTS
+Matching model name present: $MODEL_PRESENT
+State retained: $STATE_FILE
+Child ownership is unverified. Automatic cleanup is disabled.
+Review each resource, rule, dependency and ongoing charge with the owner.
 PLAN
-  exit 0
-fi
-
-if [ "${#OWNED_RULE_IDS[@]}" -gt 0 ]; then
-for rule_id in "${OWNED_RULE_IDS[@]}"; do
-  echo "Deleting owned analytics rule: $rule_id"
-  az rest --method DELETE \
-    --url "$SENTINEL_WS_ID/providers/Microsoft.SecurityInsights/alertRules/$rule_id?api-version=$RULE_API_VERSION" \
-    --output none
-done
-fi
-
-if [ "${#OWNED_RULE_IDS[@]}" -gt 0 ]; then
-  for attempt in 1 2 3 4 5; do
-    RULES_JSON="$(fetch_all_rules)"
-    remaining=0
-    for rule_id in "${OWNED_RULE_IDS[@]}"; do
-      if [ "$(jq --arg id "$rule_id" '[.value[] | select((.name // "") == $id)] | length' <<< "$RULES_JSON")" -ne 0 ]; then
-        remaining=$((remaining + 1))
-      fi
-    done
-    [ "$remaining" -eq 0 ] && break
-    [ "$attempt" -lt 5 ] && sleep 2
-  done
-  [ "$remaining" -eq 0 ] || fail 'One or more Sentinel rules still exist after delete requests; resource-group deletion was not started.'
-fi
-
-if [ "$DELETE_MODEL" = 'true' ]; then
-  az cognitiveservices account deployment delete --resource-group "$RESOURCE_GROUP" --name "$AI_NAME" --deployment-name "$MODEL_NAME_TO_DELETE" --subscription "$SUBSCRIPTION_ID" --only-show-errors
-fi
-
-if [ "$RG_EXISTS" = 'true' ]; then
-  echo "Deleting exact owned resource group asynchronously: $RESOURCE_GROUP_ID"
-  az group delete \
-    --name "$RESOURCE_GROUP" \
-    --subscription "$SUBSCRIPTION_ID" \
-    --yes --no-wait
-else
-  echo "Owned resource group is already absent: $RESOURCE_GROUP_ID"
-fi
-
-cat <<SUMMARY
-
-Cleanup requests completed for provenance-verified resources only.
-The state file remains at '$STATE_FILE' for async deletion verification and safe retry.
-SUMMARY
