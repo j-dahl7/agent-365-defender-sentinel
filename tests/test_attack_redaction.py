@@ -136,6 +136,30 @@ class AttackRedactionTests(unittest.TestCase):
             self.assertEqual(run.call_count, len(self.attack.SCENARIOS)-1)
             self.assertNotIn('wallet-attack', [call.kwargs['scenario_name'] for call in run.call_args_list])
 
+    def test_request_failure_is_named_without_its_message(self):
+        marker = 'SYNTHETIC_PRIVATE_MARKER'
+        error = type('BadRequestError', (Exception,), {})(f'400 {marker}')
+        error.status_code, error.code, error.param = 400, marker + ' with spaces', 'reasoning_effort'
+        output = io.StringIO()
+        with (patch.object(self.attack, '_build_client'), patch.object(self.attack, '_load_agent'),
+              patch.object(self.attack, 'run_prompt', side_effect=error),
+              patch.object(sys, 'argv', ['test', 'jailbreak']), patch('sys.stdout', output)):
+            self.assertEqual(self.attack.main(), 1)
+        self.assertNotIn(marker, output.getvalue())
+        self.assertIn('{"code": null, "http_status": 400, "param": "reasoning_effort", "request_failed": "BadRequestError"}', output.getvalue())
+
+    def test_reasoning_effort_is_sent_only_when_set(self):
+        from unittest.mock import Mock
+        final = types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content='complete', tool_calls=None))])
+        agent = {'system_instructions': 'fixture', 'model_deployment': 'fixture', 'tools': []}
+        for value, expected in [('', {}), ('none', {'reasoning_effort': 'none'})]:
+            create = Mock(return_value=final)
+            client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+            with self.subTest(value=value), patch.object(self.attack, 'MODEL_REASONING_EFFORT', value):
+                self.attack.run_prompt(client, agent, 'fixture')
+                sent = {key: val for key, val in create.call_args.kwargs.items() if key == 'reasoning_effort'}
+                self.assertEqual(sent, expected)
+
     def test_tool_failure_becomes_redacted_evidence_and_the_run_continues(self):
         from unittest.mock import Mock
         tool = types.SimpleNamespace(id='call-fixture', function=types.SimpleNamespace(name='search_docs', arguments='{}'))
