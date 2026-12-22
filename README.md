@@ -142,6 +142,8 @@ export MODEL_DEPLOYMENT_NAME="lab-chat"
 
 The placeholders intentionally cannot deploy. Preflight checks that the chosen version is generally available, supports Chat Completions, and advertises the requested SKU/capacity. It does not reserve quota or prove function-tool compatibility, regional deployment success, Defender alert behavior, or end-user enrichment. Verify these for the selected model. No cloud write occurs on a failed preflight.
 
+The attack client uses Chat Completions with function tools. For `gpt-6-luna`, `gpt-6-sol` and `gpt-6.1-terra`, run `export MODEL_REASONING_EFFORT=none` before `run_attack.py`. Other GPT-6 models accept function tools only through the Responses API, so this client cannot use them. See Microsoft's [reasoning model guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/reasoning).
+
 Only if the paid plan is not already Standard, review pricing and explicitly confirm the subscription-scoped change:
 
 ```bash

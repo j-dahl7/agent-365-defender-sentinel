@@ -26,6 +26,19 @@ class ReviewRepairs(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.validate_selection([{'model': model}], 'fixture-chat', '2026-01-01', 'Standard', 51)
 
+    def test_null_or_missing_capacity_fields_use_the_defaults(self):
+        # Azure CLI prints absent capacity fields as null, so a real catalogue entry looks like the first case.
+        module = load('model_preflight_null_test', ROOT / 'scripts/validate-model-selection.py')
+        for capacity in ({'minimum': None, 'maximum': 1000, 'step': None, 'default': 10, 'allowedValues': None},
+                         {'maximum': 1000, 'default': 10}):
+            model = {'format': 'OpenAI', 'name': 'fixture-chat', 'version': '2026-01-01',
+                     'lifecycleStatus': 'GenerallyAvailable', 'capabilities': {'chatCompletion': 'true'},
+                     'skus': [{'name': 'Standard', 'capacity': capacity}]}
+            with self.subTest(capacity=capacity):
+                module.validate_selection([{'model': model}], 'fixture-chat', '2026-01-01', 'Standard', 50)
+                with self.assertRaises(ValueError):
+                    module.validate_selection([{'model': model}], 'fixture-chat', '2026-01-01', 'Standard', 1001)
+
     def test_optional_resources_and_rules_are_off_by_default(self):
         main = (ROOT / 'infra/main.bicep').read_text()
         self.assertIn('param deployFoundryScaffolding bool = false', main)

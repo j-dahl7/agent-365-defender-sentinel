@@ -33,7 +33,10 @@ def validate_selection(records, name, version, sku, capacity):
             if not isinstance(offer, dict) or offer.get('name') != sku:
                 continue
             limits = offer.get('capacity') or {}
-            minimum, maximum, step = limits.get('minimum', 1), limits.get('maximum'), limits.get('step', 1)
+            # Azure CLI prints absent capacity fields as null.
+            minimum = 1 if limits.get('minimum') is None else limits['minimum']
+            step = 1 if limits.get('step') is None else limits['step']
+            maximum = limits.get('maximum')
             if capacity < minimum or (maximum is not None and capacity > maximum) or step <= 0 or (capacity - minimum) % step:
                 continue
             return
