@@ -72,7 +72,7 @@ class EndpointSafetyTests(unittest.TestCase):
         _, credential, client = self.build(self.endpoint + '/', self.state)
         credential.assert_called_once()
         self.assertEqual(client.call_args.kwargs['azure_endpoint'], self.endpoint)
-        self.assertEqual(client.call_args.kwargs['api_version'], '2024-10-01-preview')
+        self.assertEqual(client.call_args.kwargs['api_version'], '2025-04-01-preview')
 
     def test_recording_deployment_output_preserves_provenance_and_rejects_foreign_account(self):
         from endpoint_ownership import record_endpoint

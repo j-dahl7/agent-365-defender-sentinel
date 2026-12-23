@@ -8,6 +8,8 @@ only the documented Prompt Shields jailbreak alert described in the README.
 Usage:
     export AI_SERVICES_ENDPOINT="https://<ai-services>.cognitiveservices.azure.com"
     export MODEL_DEPLOYMENT="lab-chat"
+    # Only for models that accept function tools in Chat Completions without reasoning:
+    # export MODEL_REASONING_EFFORT="none"
     python run_attack.py <scenario>
 
 Scenarios:
@@ -26,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -41,6 +44,7 @@ from endpoint_ownership import validate_owned_endpoint  # noqa: E402
 
 AI_SERVICES_ENDPOINT = os.environ["AI_SERVICES_ENDPOINT"]
 MODEL_DEPLOYMENT = os.environ.get("MODEL_DEPLOYMENT", "lab-chat")
+MODEL_REASONING_EFFORT = os.environ.get("MODEL_REASONING_EFFORT", "").strip()
 AGENT_FILE = Path(__file__).resolve().parent.parent / "agent" / "agent.json"
 EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "evidence"
 
@@ -165,7 +169,7 @@ def _build_client() -> AzureOpenAI:
         DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
     )
     return AzureOpenAI(
-        api_version="2024-10-01-preview",
+        api_version="2025-04-01-preview",
         azure_endpoint=endpoint,
         azure_ad_token_provider=token_provider,
     )
@@ -193,6 +197,7 @@ def run_prompt(
         {"role": "system", "content": agent["system_instructions"]},
         {"role": "user", "content": user_prompt},
     ]
+    options = {"reasoning_effort": MODEL_REASONING_EFFORT} if MODEL_REASONING_EFFORT else {}
     for _ in range(max_turns):
         try:
             response = client.chat.completions.create(
@@ -200,6 +205,7 @@ def run_prompt(
                 messages=messages,
                 tools=agent["tools"],
                 tool_choice="auto",
+                **options,
             )
         except BadRequestError as e:
             body = getattr(e, "body", None)
@@ -261,6 +267,16 @@ def main() -> int:
             'APIConnectionError', 'APITimeoutError', 'ConnectTimeout', 'ReadTimeout'
         }
         counts['transport_errors' if transport else 'other_errors'] += 1
+        # Name the failure, never its message: an API error message can repeat prompt text.
+        def label(value):
+            return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.\[\]-]{1,80}', value) else None
+        status = getattr(error, 'status_code', None)
+        print(json.dumps({
+            'request_failed': type(error).__name__,
+            'http_status': status if isinstance(status, int) else None,
+            'code': label(getattr(error, 'code', None)),
+            'param': label(getattr(error, 'param', None)),
+        }, sort_keys=True))
 
     def record(result):
         if result is FILTERED:
